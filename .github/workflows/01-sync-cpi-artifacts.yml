@@ -1,0 +1,303 @@
+name: 01 - Sync CPI Artifacts
+
+on:
+  workflow_dispatch:
+    inputs:
+      package_id:
+        description: "CPI package ID, for example FirstTest"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  sync-cpi-artifacts:
+    name: Download CPI artifacts and commit changes
+    runs-on: ubuntu-latest
+
+    env:
+      SOURCE_CPI_TOKEN_URL: ${{ vars.SOURCE_CPI_TOKEN_URL }}
+      SOURCE_CPI_HOST: ${{ vars.SOURCE_CPI_HOST }}
+      SOURCE_CPI_CLIENT_ID: ${{ secrets.SOURCE_CPI_CLIENT_ID }}
+      SOURCE_CPI_CLIENT_SECRET: ${{ secrets.SOURCE_CPI_CLIENT_SECRET }}
+      PACKAGE_ID: ${{ inputs.package_id }}
+
+    steps:
+      # ========================================================================
+      # 1. Repository checkout
+      # ========================================================================
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # ========================================================================
+      # 2. Validate configuration
+      # ========================================================================
+      - name: Validate configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          missing=0
+
+          for variable in \
+            SOURCE_CPI_TOKEN_URL \
+            SOURCE_CPI_HOST \
+            SOURCE_CPI_CLIENT_ID \
+            SOURCE_CPI_CLIENT_SECRET \
+            PACKAGE_ID
+          do
+            if [[ -z "${!variable:-}" ]]; then
+              echo "Missing required value: $variable"
+              missing=1
+            fi
+          done
+
+          if [[ "$missing" -ne 0 ]]; then
+            exit 1
+          fi
+
+          echo "Package: $PACKAGE_ID"
+          echo "CPI host: $SOURCE_CPI_HOST"
+
+      # ========================================================================
+      # 3. Authenticate against source CPI
+      # ========================================================================
+      - name: Get source CPI access token
+        id: cpi-auth
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          response_file=$(mktemp)
+
+          http_code=$(curl -sS \
+            -o "$response_file" \
+            -w "%{http_code}" \
+            -X POST "$SOURCE_CPI_TOKEN_URL" \
+            -H "Content-Type: application/x-www-form-urlencoded" \
+            --data-urlencode "grant_type=client_credentials" \
+            --data-urlencode "client_id=$SOURCE_CPI_CLIENT_ID" \
+            --data-urlencode "client_secret=$SOURCE_CPI_CLIENT_SECRET")
+
+          if [[ ! "$http_code" =~ ^2 ]]; then
+            echo "CPI authentication failed with HTTP $http_code"
+            cat "$response_file"
+            rm -f "$response_file"
+            exit 1
+          fi
+
+          access_token=$(jq -r '.access_token // empty' "$response_file")
+          rm -f "$response_file"
+
+          if [[ -z "$access_token" ]]; then
+            echo "No access_token returned by CPI token service."
+            exit 1
+          fi
+
+          echo "::add-mask::$access_token"
+          echo "access_token=$access_token" >> "$GITHUB_OUTPUT"
+
+          echo "Source CPI authentication successful."
+
+      # ========================================================================
+      # 4. Download and extract CPI artifacts
+      # ========================================================================
+      - name: Download CPI artifacts
+        id: download
+        shell: bash
+        env:
+          CPI_ACCESS_TOKEN: ${{ steps.cpi-auth.outputs.access_token }}
+        run: |
+          set -euo pipefail
+
+          output_directory="integration-content/packages/$PACKAGE_ID"
+
+          # Rebuild the package directory from the current CPI state.
+          # This also allows deleted CPI artifacts to appear as deletions in Git.
+          rm -rf "$output_directory"
+          mkdir -p "$output_directory"
+
+          declare -A entity_sets=(
+            ["IntegrationDesigntimeArtifacts"]="IntegrationDesigntimeArtifacts"
+            ["MessageMappingDesigntimeArtifacts"]="MessageMappingDesigntimeArtifacts"
+            ["ValueMappingDesigntimeArtifacts"]="ValueMappingDesigntimeArtifacts"
+            ["ScriptCollectionDesigntimeArtifacts"]="ScriptCollectionDesigntimeArtifacts"
+            ["MessageTypeDesigntimeArtifacts"]="MessageTypeDesigntimeArtifacts"
+            ["FaultMessageTypeDesigntimeArtifacts"]="FaultMessageTypeDesigntimeArtifacts"
+            ["DataTypeDesigntimeArtifacts"]="DataTypeDesigntimeArtifacts"
+            ["ServiceInterfaceDesigntimeArtifacts"]="ServiceInterfaceDesigntimeArtifacts"
+          )
+
+          total_downloaded=0
+
+          for entity_set in "${!entity_sets[@]}"; do
+            download_endpoint="${entity_sets[$entity_set]}"
+
+            echo "Reading entity set: $entity_set"
+
+            list_file=$(mktemp)
+
+            http_code=$(curl -sS \
+              -o "$list_file" \
+              -w "%{http_code}" \
+              "${SOURCE_CPI_HOST}/api/v1/IntegrationPackages('${PACKAGE_ID}')/${entity_set}" \
+              -H "Authorization: Bearer $CPI_ACCESS_TOKEN" \
+              -H "Accept: application/json")
+
+            if [[ "$http_code" != "200" ]]; then
+              echo "Warning: $entity_set returned HTTP $http_code. Skipping."
+              cat "$list_file" || true
+              rm -f "$list_file"
+              continue
+            fi
+
+            if ! jq -e . "$list_file" >/dev/null 2>&1; then
+              echo "Warning: $entity_set did not return valid JSON. Skipping."
+              rm -f "$list_file"
+              continue
+            fi
+
+            artifact_ids=$(jq -r '.d.results[]?.Id // empty' "$list_file")
+            rm -f "$list_file"
+
+            if [[ -z "$artifact_ids" ]]; then
+              echo "No artifacts found in $entity_set."
+              continue
+            fi
+
+            while IFS= read -r artifact_id; do
+              [[ -n "$artifact_id" ]] || continue
+
+              echo "Downloading $artifact_id from $entity_set"
+
+              zip_file=$(mktemp)
+
+              http_code=$(curl -sS \
+                -o "$zip_file" \
+                -w "%{http_code}" \
+                "${SOURCE_CPI_HOST}/api/v1/${download_endpoint}(Id='${artifact_id}',Version='active')/\$value" \
+                -H "Authorization: Bearer $CPI_ACCESS_TOKEN" \
+                -H "Accept: application/octet-stream")
+
+              if [[ "$http_code" != "200" ]]; then
+                echo "Warning: download failed for $artifact_id, HTTP $http_code."
+                cat "$zip_file" || true
+                rm -f "$zip_file"
+                continue
+              fi
+
+              safe_entity_set=$(printf "%s" "$entity_set" | tr -c 'A-Za-z0-9_.-' '_')
+              safe_artifact_id=$(printf "%s" "$artifact_id" | tr -c 'A-Za-z0-9_.-' '_')
+
+              artifact_directory="${output_directory}/${safe_entity_set}/${safe_artifact_id}"
+
+              mkdir -p "$artifact_directory"
+
+              if ! unzip -q -o "$zip_file" -d "$artifact_directory"; then
+                echo "Warning: downloaded content is not a valid ZIP for $artifact_id."
+                rm -rf "$artifact_directory"
+                rm -f "$zip_file"
+                continue
+              fi
+
+              rm -f "$zip_file"
+
+              jq -n \
+                --arg packageId "$PACKAGE_ID" \
+                --arg entitySet "$entity_set" \
+                --arg artifactId "$artifact_id" \
+                '{
+                  packageId: $packageId,
+                  entitySet: $entitySet,
+                  artifactId: $artifactId,
+                  version: "active"
+                }' > "${artifact_directory}/artifact-metadata.json"
+
+              total_downloaded=$((total_downloaded + 1))
+
+            done <<< "$artifact_ids"
+          done
+
+          if [[ "$total_downloaded" -eq 0 ]]; then
+            echo "No downloadable artifacts found in package $PACKAGE_ID."
+            exit 1
+          fi
+
+          echo "Downloaded artifacts: $total_downloaded"
+          echo "total_downloaded=$total_downloaded" >> "$GITHUB_OUTPUT"
+
+      # ========================================================================
+      # 5. Remove generated timestamp noise
+      # ========================================================================
+      - name: Normalize downloaded files
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          package_directory="integration-content/packages/$PACKAGE_ID"
+
+          find "$package_directory" \
+            -type f \
+            -name "*.prop" \
+            -print0 |
+          while IFS= read -r -d '' property_file; do
+            sed -i -E \
+              '/^#[A-Za-z]{3} [A-Za-z]{3} [0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2} [A-Za-z]+ [0-9]{4}$/d' \
+              "$property_file"
+          done
+
+      # ========================================================================
+      # 6. Commit and push only if content changed
+      # ========================================================================
+      - name: Commit CPI changes
+        id: commit
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add "integration-content/packages/$PACKAGE_ID"
+
+          if git diff --cached --quiet; then
+            echo "No CPI content changes detected."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "commit_sha=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Detected CPI content changes:"
+          git diff --cached --name-status
+
+          git commit \
+            -m "Sync CPI package ${PACKAGE_ID} [skip ci]"
+
+          # Another run or user may have updated main after checkout.
+          git pull origin main --rebase
+          git push origin HEAD:main
+
+          commit_sha=$(git rev-parse HEAD)
+
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "commit_sha=$commit_sha" >> "$GITHUB_OUTPUT"
+
+          echo "Created commit: $commit_sha"
+
+      # ========================================================================
+      # 7. Workflow summary
+      # ========================================================================
+      - name: Write workflow summary
+        shell: bash
+        run: |
+          {
+            echo "## CPI synchronization"
+            echo ""
+            echo "- **Package:** \`$PACKAGE_ID\`"
+            echo "- **Artifacts downloaded:** \`${{ steps.download.outputs.total_downloaded }}\`"
+            echo "- **Git changes:** \`${{ steps.commit.outputs.changed }}\`"
+            echo "- **Commit:** \`${{ steps.commit.outputs.commit_sha }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

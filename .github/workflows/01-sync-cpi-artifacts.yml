@@ -11,6 +11,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: cpi-sync-${{ inputs.package_id }}
+  cancel-in-progress: false
+
 jobs:
   sync-cpi-artifacts:
     name: Download CPI artifacts and commit changes

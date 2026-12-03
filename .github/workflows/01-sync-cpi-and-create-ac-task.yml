@@ -11,7 +11,6 @@ on:
 permissions:
   contents: write
 
-# Only one synchronization for the same CPI package can run at a time.
 concurrency:
   group: cpi-sync-${{ inputs.package_id }}
   cancel-in-progress: false
@@ -37,17 +36,11 @@ jobs:
       PACKAGE_ID: ${{ inputs.package_id }}
 
     steps:
-      # ------------------------------------------------------------------------
-      # Checkout
-      # ------------------------------------------------------------------------
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      # ------------------------------------------------------------------------
-      # Validate CPI configuration
-      # ------------------------------------------------------------------------
       - name: Validate CPI configuration
         shell: bash
         run: |
@@ -75,9 +68,6 @@ jobs:
           echo "Package:  $PACKAGE_ID"
           echo "CPI host: $SOURCE_CPI_HOST"
 
-      # ------------------------------------------------------------------------
-      # Authenticate against Source CPI
-      # ------------------------------------------------------------------------
       - name: Get Source CPI access token
         id: cpi-auth
         shell: bash
@@ -115,9 +105,6 @@ jobs:
 
           echo "Source CPI authentication successful."
 
-      # ------------------------------------------------------------------------
-      # Download and extract CPI artifacts
-      # ------------------------------------------------------------------------
       - name: Download CPI artifacts
         id: download
         shell: bash
@@ -247,7 +234,6 @@ jobs:
             exit 1
           fi
 
-          # Replace the repository snapshot only after the downloads succeeded.
           rm -rf "$output_directory"
           mkdir -p "$(dirname "$output_directory")"
           mv "$package_snapshot" "$output_directory"
@@ -255,9 +241,6 @@ jobs:
           echo "Downloaded artifacts: $total_downloaded"
           echo "total_downloaded=$total_downloaded" >> "$GITHUB_OUTPUT"
 
-      # ------------------------------------------------------------------------
-      # Normalize generated CPI files
-      # ------------------------------------------------------------------------
       - name: Normalize downloaded files
         shell: bash
         run: |
@@ -275,9 +258,6 @@ jobs:
               "$property_file"
           done
 
-      # ------------------------------------------------------------------------
-      # Commit only meaningful changes
-      # ------------------------------------------------------------------------
       - name: Commit and push CPI changes
         id: commit
         shell: bash
@@ -313,9 +293,6 @@ jobs:
 
           echo "Created commit: $commit_sha"
 
-      # ------------------------------------------------------------------------
-      # Synchronization summary
-      # ------------------------------------------------------------------------
       - name: Write synchronization summary
         shell: bash
         run: |
@@ -339,9 +316,7 @@ jobs:
   create-activecontrol-task:
     name: Create ActiveControl Business Task
     needs: sync-cpi-artifacts
-
     if: needs.sync-cpi-artifacts.outputs.changed == 'true'
-
     runs-on: ubuntu-latest
 
     outputs:
@@ -362,7 +337,6 @@ jobs:
       PACKAGE_ID: ${{ inputs.package_id }}
       GIT_COMMIT: ${{ needs.sync-cpi-artifacts.outputs.commit_sha }}
 
-      # Fixed demo values confirmed in this ActiveControl instance.
       AC_PROJECT_ID: "10026080400000000033"
       AC_PROJECT_CAPTION: "Weekly Release"
 
@@ -377,9 +351,6 @@ jobs:
       AC_TESTER_INITIALS: "A"
 
     steps:
-      # ------------------------------------------------------------------------
-      # Validate ActiveControl configuration
-      # ------------------------------------------------------------------------
       - name: Validate ActiveControl configuration
         shell: bash
         run: |
@@ -412,18 +383,12 @@ jobs:
           echo "Package: $PACKAGE_ID"
           echo "Commit:  $GIT_COMMIT"
 
-      # ------------------------------------------------------------------------
-      # Create Business Task
-      # ------------------------------------------------------------------------
       - name: Create Business Task
         id: create-task
         shell: bash
         run: |
           set -euo pipefail
 
-          # ------------------------------------------------------------
-          # ActiveControl login
-          # ------------------------------------------------------------
           login_payload=$(jq -n \
             --arg system "$AC_SYSTEM" \
             --arg username "$AC_USERNAME" \
@@ -466,9 +431,6 @@ jobs:
           echo "::add-mask::$ac_token"
           echo "ActiveControl login successful."
 
-          # ------------------------------------------------------------
-          # Build Business Task values
-          # ------------------------------------------------------------
           now_utc=$(date -u +"%Y-%m-%dT%H:%M:%S.000Z")
           short_sha="${GIT_COMMIT:0:12}"
 
@@ -479,9 +441,6 @@ jobs:
 
           ac_description="Created from GitHub Actions, Package=${PACKAGE_ID}, Commit=${GIT_COMMIT}, Repository=${GITHUB_REPOSITORY}, Run=${run_url}"
 
-          # ------------------------------------------------------------
-          # Build Business Task payload
-          # ------------------------------------------------------------
           task_payload=$(jq -n \
             --arg caption "$ac_caption" \
             --arg reference "$ac_reference" \
@@ -614,9 +573,6 @@ jobs:
               attachments: []
             }')
 
-          # ------------------------------------------------------------
-          # Send Business Task creation request
-          # ------------------------------------------------------------
           response_file=$(mktemp)
 
           create_http_code=$(curl -sS \
@@ -655,9 +611,6 @@ jobs:
           echo "task_caption=$ac_caption" >> "$GITHUB_OUTPUT"
           echo "task_description=$ac_description" >> "$GITHUB_OUTPUT"
 
-      # ------------------------------------------------------------------------
-      # Business Task summary
-      # ------------------------------------------------------------------------
       - name: Write ActiveControl task summary
         shell: bash
         run: |
@@ -701,9 +654,6 @@ jobs:
       GIT_COMMIT: ${{ needs.sync-cpi-artifacts.outputs.commit_sha }}
 
     steps:
-      # ------------------------------------------------------------------------
-      # Validate Transport Form inputs
-      # ------------------------------------------------------------------------
       - name: Validate Transport Form configuration
         shell: bash
         run: |
@@ -738,18 +688,12 @@ jobs:
           echo "Package:       $PACKAGE_ID"
           echo "Commit:        $GIT_COMMIT"
 
-      # ------------------------------------------------------------------------
-      # Create and link Transport Form
-      # ------------------------------------------------------------------------
       - name: Create Transport Form
         id: create-form
         shell: bash
         run: |
           set -euo pipefail
 
-          # ------------------------------------------------------------
-          # ActiveControl login
-          # ------------------------------------------------------------
           login_payload=$(jq -n \
             --arg system "$AC_SYSTEM" \
             --arg username "$AC_USERNAME" \
@@ -792,20 +736,11 @@ jobs:
           echo "::add-mask::$ac_token"
           echo "ActiveControl login successful."
 
-          # ------------------------------------------------------------
-          # Transport Form values
-          # ------------------------------------------------------------
           now_utc=$(date -u +"%Y-%m-%dT%H:%M:%S.000Z")
 
-          # REQTEXT / transport request description.
-          # ActiveControl requires this field to be non-empty.
           request_text="CPI ${PACKAGE_ID} ${AC_TASK_REFERENCE}"
-
           form_description="CPI Package ${PACKAGE_ID}, Commit=${GIT_COMMIT}"
 
-          # ------------------------------------------------------------
-          # Transport Form payload
-          # ------------------------------------------------------------
           form_payload=$(jq -n \
             --arg taskId "$AC_TASK_ID" \
             --arg taskReference "$AC_TASK_REFERENCE" \
@@ -893,7 +828,13 @@ jobs:
 
                 description: $requestText,
 
-                customFields: [],
+                customFields: [
+                  {
+                    id: "REQTEXT",
+                    value: $requestText,
+                    code: ""
+                  }
+                ],
 
                 requestDetails: {
                   requestId: "",
@@ -1031,21 +972,16 @@ jobs:
               manualSteps: []
             }')
 
-          # ------------------------------------------------------------
-          # Diagnostic output for mandatory REQTEXT field
-          # ------------------------------------------------------------
           echo "Transport Form request fields:"
 
           echo "$form_payload" |
             jq '{
               requestDescription: .transportForm.requestDescription,
               description: .transportForm.description,
+              customFields: .transportForm.customFields,
               requestDetailsDescription: .transportForm.requestDetails.description
             }'
 
-          # ------------------------------------------------------------
-          # Create Transport Form
-          # ------------------------------------------------------------
           response_file=$(mktemp)
 
           create_code=$(curl -sS \
@@ -1083,9 +1019,6 @@ jobs:
 
           echo "form_id=$form_id" >> "$GITHUB_OUTPUT"
 
-      # ------------------------------------------------------------------------
-      # Transport Form summary
-      # ------------------------------------------------------------------------
       - name: Write Transport Form summary
         shell: bash
         run: |

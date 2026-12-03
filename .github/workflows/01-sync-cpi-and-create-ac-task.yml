@@ -11,15 +11,14 @@ on:
 permissions:
   contents: write
 
-# Only one synchronization for the same package may run at a time.
-# Other packages can still be synchronized in parallel.
+# Only one synchronization for the same package runs at a time.
 concurrency:
   group: cpi-sync-${{ inputs.package_id }}
   cancel-in-progress: false
 
 jobs:
   # ============================================================================
-  # JOB 1: SYNCHRONIZE CPI ARTIFACTS TO GITHUB
+  # JOB 1: SYNCHRONIZE CPI ARTIFACTS
   # ============================================================================
   sync-cpi-artifacts:
     name: Synchronize CPI artifacts
@@ -38,17 +37,11 @@ jobs:
       PACKAGE_ID: ${{ inputs.package_id }}
 
     steps:
-      # ------------------------------------------------------------------------
-      # Checkout
-      # ------------------------------------------------------------------------
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      # ------------------------------------------------------------------------
-      # Configuration validation
-      # ------------------------------------------------------------------------
       - name: Validate CPI configuration
         shell: bash
         run: |
@@ -76,9 +69,6 @@ jobs:
           echo "Package:  $PACKAGE_ID"
           echo "CPI host: $SOURCE_CPI_HOST"
 
-      # ------------------------------------------------------------------------
-      # Authenticate against Source CPI
-      # ------------------------------------------------------------------------
       - name: Get Source CPI access token
         id: cpi-auth
         shell: bash
@@ -116,9 +106,6 @@ jobs:
 
           echo "Source CPI authentication successful."
 
-      # ------------------------------------------------------------------------
-      # Download and extract artifacts
-      # ------------------------------------------------------------------------
       - name: Download CPI artifacts
         id: download
         shell: bash
@@ -129,6 +116,7 @@ jobs:
 
           output_directory="integration-content/packages/$PACKAGE_ID"
           temporary_directory=$(mktemp -d)
+          package_snapshot="$temporary_directory/$PACKAGE_ID"
 
           cleanup() {
             rm -rf "$temporary_directory"
@@ -136,7 +124,6 @@ jobs:
 
           trap cleanup EXIT
 
-          package_snapshot="$temporary_directory/$PACKAGE_ID"
           mkdir -p "$package_snapshot"
 
           declare -A entity_sets=(
@@ -248,7 +235,7 @@ jobs:
             exit 1
           fi
 
-          # Only replace the repository snapshot after downloads succeeded.
+          # Replace the repository snapshot only after downloads succeeded.
           rm -rf "$output_directory"
           mkdir -p "$(dirname "$output_directory")"
           mv "$package_snapshot" "$output_directory"
@@ -256,9 +243,6 @@ jobs:
           echo "Downloaded artifacts: $total_downloaded"
           echo "total_downloaded=$total_downloaded" >> "$GITHUB_OUTPUT"
 
-      # ------------------------------------------------------------------------
-      # Remove generated timestamp noise
-      # ------------------------------------------------------------------------
       - name: Normalize downloaded files
         shell: bash
         run: |
@@ -276,9 +260,6 @@ jobs:
               "$property_file"
           done
 
-      # ------------------------------------------------------------------------
-      # Commit only meaningful changes
-      # ------------------------------------------------------------------------
       - name: Commit and push CPI changes
         id: commit
         shell: bash
@@ -314,9 +295,6 @@ jobs:
 
           echo "Created commit: $commit_sha"
 
-      # ------------------------------------------------------------------------
-      # Synchronization summary
-      # ------------------------------------------------------------------------
       - name: Write synchronization summary
         shell: bash
         run: |
@@ -341,10 +319,15 @@ jobs:
     name: Create ActiveControl Business Task
     needs: sync-cpi-artifacts
 
-    # No BT is created if the CPI snapshot did not meaningfully change.
     if: needs.sync-cpi-artifacts.outputs.changed == 'true'
 
     runs-on: ubuntu-latest
+
+    outputs:
+      task_id: ${{ steps.create-task.outputs.task_id }}
+      task_reference: ${{ steps.create-task.outputs.task_reference }}
+      task_caption: ${{ steps.create-task.outputs.task_caption }}
+      task_description: ${{ steps.create-task.outputs.task_description }}
 
     env:
       AC_BASE_URL: ${{ vars.AC_BASE_URL }}
@@ -358,25 +341,21 @@ jobs:
       PACKAGE_ID: ${{ inputs.package_id }}
       GIT_COMMIT: ${{ needs.sync-cpi-artifacts.outputs.commit_sha }}
 
-      # Fixed demo values.
-      # These IDs must belong to the AC instance configured above.
+      # Fixed demo values confirmed in the current AC instance.
       AC_PROJECT_ID: "10026080400000000033"
-      AC_PROJECT_CAPTION: "BAU - Weekly Release (Week #3)"
+      AC_PROJECT_CAPTION: "Weekly Release"
 
       AC_TASK_TYPE_ID: "10026072400000000014"
-      AC_TASK_TYPE_CAPTION: "Jira - Story"
+      AC_TASK_TYPE_CAPTION: "JIRA - Story"
 
       AC_PRIORITY_ID: "2"
       AC_PRIORITY_CAPTION: "Normal"
 
       AC_TESTER_UNAME: "AYILDIRIM"
-      AC_TESTER_FULLNAME: "Alperen Yildirim"
-      AC_TESTER_INITIALS: "AY"
+      AC_TESTER_FULLNAME: "AYILDIRIM"
+      AC_TESTER_INITIALS: "A"
 
     steps:
-      # ------------------------------------------------------------------------
-      # Validate ActiveControl configuration
-      # ------------------------------------------------------------------------
       - name: Validate ActiveControl configuration
         shell: bash
         run: |
@@ -409,9 +388,6 @@ jobs:
           echo "Package: $PACKAGE_ID"
           echo "Commit:  $GIT_COMMIT"
 
-      # ------------------------------------------------------------------------
-      # Authenticate and create the Business Task
-      # ------------------------------------------------------------------------
       - name: Create Business Task
         id: create-task
         shell: bash
@@ -464,7 +440,7 @@ jobs:
           echo "ActiveControl login successful."
 
           # ------------------------------------------------------------
-          # Build Business Task values
+          # Business Task data
           # ------------------------------------------------------------
           now_utc=$(date -u +"%Y-%m-%dT%H:%M:%S.000Z")
           short_sha="${GIT_COMMIT:0:12}"
@@ -476,9 +452,6 @@ jobs:
 
           ac_description="Created from GitHub Actions, Package=${PACKAGE_ID}, Commit=${GIT_COMMIT}, Repository=${GITHUB_REPOSITORY}, Run=${run_url}"
 
-          # ------------------------------------------------------------
-          # Build the ActiveControl payload
-          # ------------------------------------------------------------
           task_payload=$(jq -n \
             --arg caption "$ac_caption" \
             --arg reference "$ac_reference" \
@@ -611,9 +584,6 @@ jobs:
               attachments: []
             }')
 
-          # ------------------------------------------------------------
-          # Create the Business Task
-          # ------------------------------------------------------------
           response_file=$(mktemp)
 
           create_http_code=$(curl -sS \
@@ -642,24 +612,422 @@ jobs:
 
           if [[ -z "$task_id" ]]; then
             echo "Request succeeded, but no Business Task ID was returned."
-          else
-            echo "ActiveControl Business Task created: $task_id"
+            exit 1
           fi
+
+          echo "ActiveControl Business Task created: $task_id"
 
           echo "task_id=$task_id" >> "$GITHUB_OUTPUT"
           echo "task_reference=$ac_reference" >> "$GITHUB_OUTPUT"
+          echo "task_caption=$ac_caption" >> "$GITHUB_OUTPUT"
+          echo "task_description=$ac_description" >> "$GITHUB_OUTPUT"
 
-      # ------------------------------------------------------------------------
-      # ActiveControl summary
-      # ------------------------------------------------------------------------
-      - name: Write ActiveControl summary
+      - name: Write ActiveControl task summary
         shell: bash
         run: |
           {
             echo "## ActiveControl Business Task"
             echo ""
             echo "- **Package:** \`$PACKAGE_ID\`"
-            echo "- **Approved commit candidate:** \`$GIT_COMMIT\`"
+            echo "- **Commit:** \`$GIT_COMMIT\`"
             echo "- **Task ID:** \`${{ steps.create-task.outputs.task_id }}\`"
             echo "- **Reference:** \`${{ steps.create-task.outputs.task_reference }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ============================================================================
+  # JOB 3: CREATE ACTIVECONTROL TRANSPORT FORM
+  # ============================================================================
+  create-activecontrol-transport-form:
+    name: Create ActiveControl Transport Form
+
+    needs:
+      - sync-cpi-artifacts
+      - create-activecontrol-task
+
+    if: needs.create-activecontrol-task.outputs.task_id != ''
+
+    runs-on: ubuntu-latest
+
+    env:
+      AC_BASE_URL: ${{ vars.AC_BASE_URL }}
+      AC_LOGIN_ENDPOINT: ${{ vars.AC_LOGIN_ENDPOINT }}
+      AC_SYSTEM: ${{ vars.AC_SYSTEM }}
+
+      AC_USERNAME: ${{ secrets.AC_USERNAME }}
+      AC_PASSWORD: ${{ secrets.AC_PASSWORD }}
+
+      AC_TASK_ID: ${{ needs.create-activecontrol-task.outputs.task_id }}
+      AC_TASK_REFERENCE: ${{ needs.create-activecontrol-task.outputs.task_reference }}
+      AC_TASK_CAPTION: ${{ needs.create-activecontrol-task.outputs.task_caption }}
+      AC_TASK_DESCRIPTION: ${{ needs.create-activecontrol-task.outputs.task_description }}
+
+      PACKAGE_ID: ${{ inputs.package_id }}
+      GIT_COMMIT: ${{ needs.sync-cpi-artifacts.outputs.commit_sha }}
+
+    steps:
+      - name: Validate Transport Form configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          missing=0
+
+          for variable in \
+            AC_BASE_URL \
+            AC_LOGIN_ENDPOINT \
+            AC_SYSTEM \
+            AC_USERNAME \
+            AC_PASSWORD \
+            AC_TASK_ID \
+            AC_TASK_REFERENCE \
+            PACKAGE_ID \
+            GIT_COMMIT
+          do
+            if [[ -z "${!variable:-}" ]]; then
+              echo "Missing required value: $variable"
+              missing=1
+            fi
+          done
+
+          if [[ "$missing" -ne 0 ]]; then
+            exit 1
+          fi
+
+          echo "Business Task: $AC_TASK_ID"
+          echo "Package:       $PACKAGE_ID"
+          echo "Commit:        $GIT_COMMIT"
+
+      - name: Create Transport Form
+        id: create-form
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # ------------------------------------------------------------
+          # ActiveControl login
+          # ------------------------------------------------------------
+          login_payload=$(jq -n \
+            --arg system "$AC_SYSTEM" \
+            --arg username "$AC_USERNAME" \
+            --arg password "$AC_PASSWORD" \
+            '{
+              system: $system,
+              username: $username,
+              password: $password,
+              pwIsNotEncoded: true,
+              scopes: ["string"],
+              sessionDurationInSec: 0
+            }')
+
+          login_file=$(mktemp)
+
+          login_code=$(curl -sS \
+            -o "$login_file" \
+            -w "%{http_code}" \
+            -X POST \
+            "${AC_BASE_URL}${AC_LOGIN_ENDPOINT}" \
+            -H "Accept: application/json" \
+            -H "Content-Type: application/json" \
+            -d "$login_payload")
+
+          if [[ ! "$login_code" =~ ^2 ]]; then
+            echo "ActiveControl login failed with HTTP $login_code"
+            cat "$login_file"
+            rm -f "$login_file"
+            exit 1
+          fi
+
+          ac_token=$(jq -r '.access_token // empty' "$login_file")
+          rm -f "$login_file"
+
+          if [[ -z "$ac_token" ]]; then
+            echo "ActiveControl login returned no access_token."
+            exit 1
+          fi
+
+          echo "::add-mask::$ac_token"
+          echo "ActiveControl login successful."
+
+          # ------------------------------------------------------------
+          # Transport Form payload
+          # ------------------------------------------------------------
+          now_utc=$(date -u +"%Y-%m-%dT%H:%M:%S.000Z")
+
+          form_description="CPI Package ${PACKAGE_ID}, Commit=${GIT_COMMIT}"
+
+          form_payload=$(jq -n \
+            --arg taskId "$AC_TASK_ID" \
+            --arg taskReference "$AC_TASK_REFERENCE" \
+            --arg taskCaption "$AC_TASK_CAPTION" \
+            --arg taskDescription "$AC_TASK_DESCRIPTION" \
+            --arg packageId "$PACKAGE_ID" \
+            --arg description "$form_description" \
+            --arg now "$now_utc" \
+            '{
+              transportForm: {
+                requestId: "",
+                requestDescription: ("CPI " + $packageId),
+
+                type: {
+                  typeId: "10026080400000000032",
+                  caption: "BTP - Integration Suite"
+                },
+
+                group: {
+                  groupId: "10026072400000000004",
+                  caption: "Basis"
+                },
+
+                transportFormOwner: {
+                  uname: "AYILDIRIM",
+                  fullName: "AYILDIRIM",
+                  initials: "A"
+                },
+
+                releaseDate: "",
+
+                locations: {
+                  isCompleted: false,
+                  caption: "KTN - BTP: Import into Design Time",
+                  path: {
+                    pathId: 3,
+                    caption: "BTP - Integration Suite (CPI)"
+                  },
+                  locations: [
+                    {
+                      target: 6,
+                      location: "I",
+                      caption: "KTN - BTP: Import into Design Time"
+                    }
+                  ]
+                },
+
+                isLocked: false,
+
+                ragStatuses: {
+                  statuses: [],
+                  objectCount: 0,
+                  keyCount: 0
+                },
+
+                requestType: {
+                  id: "K",
+                  caption: "Workbench Request"
+                },
+
+                creationDateTime: $now,
+
+                changeType: {
+                  id: "NonTrDeployment",
+                  caption: "Non-Transport Deployment (SAP or non-SAP system)"
+                },
+
+                isReleased: false,
+                isClientDependent: false,
+                client: "100",
+                sourceSystem: "KTN",
+                importReturnCode: 0,
+
+                importStatus: {
+                  id: "None",
+                  caption: ""
+                },
+
+                exportStatus: {
+                  id: 0,
+                  caption: "OK"
+                },
+
+                importClient: "",
+                description: $description,
+                customFields: [],
+
+                requestDetails: {
+                  requestId: "",
+                  description: ("CPI " + $packageId),
+
+                  owner: {
+                    uname: "AYILDIRIM",
+                    fullName: "AYILDIRIM",
+                    initials: "A"
+                  },
+
+                  transportType: {
+                    id: "K",
+                    caption: "Workbench Request"
+                  },
+
+                  isReleased: false,
+                  client: "100",
+                  isClientDependent: false,
+
+                  target: {
+                    targetId: 6,
+                    caption: "KTN - BTP: Import into Design Time",
+                    systemId: "KTN"
+                  },
+
+                  ctsProject: {
+                    description: "",
+                    externalCtsProjectId: "",
+                    ctsProjectId: ""
+                  },
+
+                  sapTarget: {
+                    systemName: "DUM",
+                    caption: "virtual system"
+                  },
+
+                  ossNotes: "",
+                  containsRepairs: false,
+                  businessTaskUsers: [],
+
+                  allowedActions: {
+                    canReleaseTransport: true,
+                    canDeleteTransport: true,
+                    canCreateSapTasks: true,
+                    canDeleteSapTasks: true
+                  },
+
+                  hasTransportForm: true,
+                  transportTasks: []
+                },
+
+                linkedBusinessTasks: [
+                  {
+                    id: $taskId,
+                    caption: $taskCaption,
+                    reference: $taskReference,
+
+                    group: {
+                      groupId: "",
+                      caption: ""
+                    },
+
+                    type: {
+                      typeId: "10026072400000000014",
+                      caption: "JIRA - Story"
+                    },
+
+                    tester: {
+                      uname: "AYILDIRIM",
+                      fullName: "AYILDIRIM",
+                      initials: "A"
+                    },
+
+                    priority: {
+                      id: "2",
+                      caption: "Normal"
+                    },
+
+                    project: {
+                      projectId: "10026080400000000033",
+                      caption: "Weekly Release"
+                    },
+
+                    locked: false,
+
+                    deploymentStatus: {
+                      statusId: "",
+                      caption: "",
+                      statusIsOverridden: false
+                    },
+
+                    planningStatus: {
+                      statusId: "",
+                      caption: "",
+                      statusIsOverridden: false
+                    },
+
+                    testingStatus: {
+                      id: "",
+                      caption: ""
+                    },
+
+                    ragStatuses: {
+                      statuses: [],
+                      objectCount: 0,
+                      keyCount: 0
+                    },
+
+                    creationDateTime: $now,
+
+                    createdBy: {
+                      uname: "AYILDIRIM",
+                      fullName: "AYILDIRIM",
+                      initials: "A"
+                    },
+
+                    description: $taskDescription,
+                    customFields: [],
+                    relationships: [],
+                    dependencies: []
+                  }
+                ],
+
+                unconditionalModes: {
+                  modeOnePreviouslyImported: true,
+                  modeTwoOverwriteOriginal: false,
+                  modeSixUnconfirmedRepairs: false,
+                  modeEightCustomerTables: false
+                }
+              },
+
+              attachments: [],
+              dependencies: [],
+              manualSteps: []
+            }')
+
+          # ------------------------------------------------------------
+          # Create the Transport Form
+          # ------------------------------------------------------------
+          response_file=$(mktemp)
+
+          create_code=$(curl -sS \
+            -o "$response_file" \
+            -w "%{http_code}" \
+            -X POST \
+            "${AC_BASE_URL}/api/forms?overrideWarning=false" \
+            -H "Accept: application/json" \
+            -H "Content-Type: application/json" \
+            -H "Cookie: wp-access-token=${ac_token}" \
+            -H "Authorization: Bearer ${ac_token}" \
+            -d "$form_payload")
+
+          if [[ ! "$create_code" =~ ^2 ]]; then
+            echo "Transport Form creation failed with HTTP $create_code"
+            cat "$response_file"
+            rm -f "$response_file"
+            exit 1
+          fi
+
+          form_id=$(jq -r \
+            '.requestId // .transportForm.requestId // .id // empty' \
+            "$response_file")
+
+          echo "Transport Form creation accepted."
+
+          if [[ -n "$form_id" ]]; then
+            echo "Transport Form ID: $form_id"
+          else
+            echo "No Transport Form ID found in response:"
+            cat "$response_file"
+          fi
+
+          rm -f "$response_file"
+
+          echo "form_id=$form_id" >> "$GITHUB_OUTPUT"
+
+      - name: Write Transport Form summary
+        shell: bash
+        run: |
+          {
+            echo "## ActiveControl Transport Form"
+            echo ""
+            echo "- **Business Task:** \`$AC_TASK_ID\`"
+            echo "- **Package:** \`$PACKAGE_ID\`"
+            echo "- **Commit:** \`$GIT_COMMIT\`"
+            echo "- **Transport Form:** \`${{ steps.create-form.outputs.form_id }}\`"
+            echo "- **Path:** \`BTP - Integration Suite (CPI)\`"
+            echo "- **Initial location:** \`KTN - BTP: Import into Design Time\`"
           } >> "$GITHUB_STEP_SUMMARY"

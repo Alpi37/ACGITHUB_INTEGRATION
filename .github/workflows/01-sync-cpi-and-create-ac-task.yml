@@ -830,9 +830,9 @@ jobs:
 
                 customFields: [
                   {
-                    id: "REQTEXT",
-                    value: $requestText,
-                    code: ""
+                    id: "",
+                    value: "CPI FirstTest GH-...",
+                    code: "REQTEXT"
                   }
                 ],
 

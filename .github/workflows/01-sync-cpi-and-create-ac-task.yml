@@ -36,17 +36,11 @@ jobs:
       PACKAGE_ID: ${{ inputs.package_id }}
 
     steps:
-      # ------------------------------------------------------------------------
-      # Checkout
-      # ------------------------------------------------------------------------
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      # ------------------------------------------------------------------------
-      # Validate CPI configuration
-      # ------------------------------------------------------------------------
       - name: Validate CPI configuration
         shell: bash
         run: |
@@ -74,9 +68,6 @@ jobs:
           echo "Package:  $PACKAGE_ID"
           echo "CPI host: $SOURCE_CPI_HOST"
 
-      # ------------------------------------------------------------------------
-      # Authenticate against Source CPI
-      # ------------------------------------------------------------------------
       - name: Get Source CPI access token
         id: cpi-auth
         shell: bash
@@ -114,9 +105,6 @@ jobs:
 
           echo "Source CPI authentication successful."
 
-      # ------------------------------------------------------------------------
-      # Download and extract CPI artifacts
-      # ------------------------------------------------------------------------
       - name: Download CPI artifacts
         id: download
         shell: bash
@@ -245,7 +233,6 @@ jobs:
             exit 1
           fi
 
-          # Replace the repository snapshot only after the downloads succeeded.
           rm -rf "$output_directory"
           mkdir -p "$(dirname "$output_directory")"
           mv "$package_snapshot" "$output_directory"
@@ -253,9 +240,6 @@ jobs:
           echo "Downloaded artifacts: $total_downloaded"
           echo "total_downloaded=$total_downloaded" >> "$GITHUB_OUTPUT"
 
-      # ------------------------------------------------------------------------
-      # Remove generated timestamps
-      # ------------------------------------------------------------------------
       - name: Normalize downloaded files
         shell: bash
         run: |
@@ -273,9 +257,6 @@ jobs:
               "$property_file"
           done
 
-      # ------------------------------------------------------------------------
-      # Commit only meaningful changes
-      # ------------------------------------------------------------------------
       - name: Commit and push CPI changes
         id: commit
         shell: bash
@@ -311,9 +292,6 @@ jobs:
 
           echo "Created commit: $commit_sha"
 
-      # ------------------------------------------------------------------------
-      # Summary
-      # ------------------------------------------------------------------------
       - name: Write synchronization summary
         shell: bash
         run: |
@@ -361,7 +339,6 @@ jobs:
       PACKAGE_ID: ${{ inputs.package_id }}
       GIT_COMMIT: ${{ needs.sync-cpi-artifacts.outputs.commit_sha }}
 
-      # Fixed demo configuration
       AC_PROJECT_ID: "10026080400000000033"
       AC_PROJECT_CAPTION: "Weekly Release"
 
@@ -376,9 +353,6 @@ jobs:
       AC_TESTER_INITIALS: "A"
 
     steps:
-      # ------------------------------------------------------------------------
-      # Validate ActiveControl configuration
-      # ------------------------------------------------------------------------
       - name: Validate ActiveControl configuration
         shell: bash
         run: |
@@ -408,16 +382,12 @@ jobs:
             exit 1
           fi
 
-      # ------------------------------------------------------------------------
-      # Create Business Task
-      # ------------------------------------------------------------------------
       - name: Create Business Task
         id: create-task
         shell: bash
         run: |
           set -euo pipefail
 
-          # ActiveControl login
           login_payload=$(jq -n \
             --arg system "$AC_SYSTEM" \
             --arg username "$AC_USERNAME" \
@@ -459,7 +429,6 @@ jobs:
 
           echo "::add-mask::$ac_token"
 
-          # Business Task data
           now_utc=$(date -u +"%Y-%m-%dT%H:%M:%S.000Z")
           short_sha="${GIT_COMMIT:0:12}"
 
@@ -470,7 +439,6 @@ jobs:
 
           ac_description="Created from GitHub Actions, Package=${PACKAGE_ID}, Commit=${GIT_COMMIT}, Repository=${GITHUB_REPOSITORY}, Run=${run_url}"
 
-          # Business Task payload
           task_payload=$(jq -n \
             --arg caption "$ac_caption" \
             --arg reference "$ac_reference" \
@@ -602,6 +570,7 @@ jobs:
                   caption: "",
                   roleFunctionId: ""
                 },
+
                 oneOffDateTime: ""
               },
 
@@ -667,9 +636,6 @@ jobs:
           echo "task_description=$ac_description" >> "$GITHUB_OUTPUT"
           echo "task_creation_time=$now_utc" >> "$GITHUB_OUTPUT"
 
-      # ------------------------------------------------------------------------
-      # Summary
-      # ------------------------------------------------------------------------
       - name: Write ActiveControl task summary
         shell: bash
         run: |
@@ -704,7 +670,6 @@ jobs:
       AC_USERNAME: ${{ secrets.AC_USERNAME }}
       AC_PASSWORD: ${{ secrets.AC_PASSWORD }}
 
-      # Exact Business Task created by Job 2
       AC_TASK_ID: ${{ needs.create-activecontrol-task.outputs.task_id }}
       AC_TASK_REFERENCE: ${{ needs.create-activecontrol-task.outputs.task_reference }}
       AC_TASK_CAPTION: ${{ needs.create-activecontrol-task.outputs.task_caption }}
@@ -715,9 +680,6 @@ jobs:
       GIT_COMMIT: ${{ needs.sync-cpi-artifacts.outputs.commit_sha }}
 
     steps:
-      # ------------------------------------------------------------------------
-      # Validate inputs
-      # ------------------------------------------------------------------------
       - name: Validate Transport Form inputs
         shell: bash
         run: |
@@ -741,14 +703,16 @@ jobs:
             fi
           done
 
+          if [[ ! "$AC_TASK_ID" =~ ^[0-9]+$ ]]; then
+            echo "ActiveControl Task ID is not numeric: $AC_TASK_ID"
+            exit 1
+          fi
+
           echo "Business Task: $AC_TASK_ID"
           echo "Reference:     $AC_TASK_REFERENCE"
           echo "Package:       $PACKAGE_ID"
           echo "Commit:        $GIT_COMMIT"
 
-      # ------------------------------------------------------------------------
-      # ActiveControl login
-      # ------------------------------------------------------------------------
       - name: Login to ActiveControl
         id: ac-login
         shell: bash
@@ -800,7 +764,7 @@ jobs:
           echo "ActiveControl login successful."
 
       # ------------------------------------------------------------------------
-      # ActiveControl initializes the dummy request and Transport Form
+      # Initialize new form using exact integer BT ID
       # ------------------------------------------------------------------------
       - name: Get new Transport Form defaults
         id: form-defaults
@@ -812,29 +776,53 @@ jobs:
 
           request_text="CPI ${PACKAGE_ID} ${AC_TASK_REFERENCE}"
 
-          # Keep the ActiveControl ID as a string.
-          # This avoids numeric precision loss for long AC IDs.
-          defaults_request=$(jq -n \
-            --arg taskId "$AC_TASK_ID" \
-            --arg description "$request_text" \
-            '{
-              additionalLinks: [
-                {
-                  id: $taskId,
-                  class: "TASK",
-                  ctmsDetails: {
-                    createdAt: "",
-                    owner: "",
-                    description: ""
+          # Python is used here because the ActiveControl ID is a 20-digit integer.
+          # jq stores numbers as IEEE-754 doubles and can lose precision.
+          defaults_request=$(
+            AC_TASK_ID="$AC_TASK_ID" \
+            REQUEST_TEXT="$request_text" \
+            python3 - <<'PY'
+          import json
+          import os
+
+          task_id = int(os.environ["AC_TASK_ID"])
+          request_text = os.environ["REQUEST_TEXT"]
+
+          payload = {
+              "additionalLinks": [
+                  {
+                      "id": task_id,
+                      "class": "TASK",
+                      "ctmsDetails": {
+                          "createdAt": "",
+                          "owner": "",
+                          "description": ""
+                      }
                   }
-                }
               ],
-              description: $description
-            }')
+              "description": request_text
+          }
+
+          print(json.dumps(payload, separators=(",", ":")))
+          PY
+          )
 
           echo "Requesting ActiveControl form defaults:"
           echo "  Business Task: $AC_TASK_ID"
           echo "  Description:   $request_text"
+
+          # Safe diagnostic: shows the numeric type and value, but no credentials.
+          DEFAULTS_REQUEST="$defaults_request" python3 - <<'PY'
+          import json
+          import os
+
+          payload = json.loads(os.environ["DEFAULTS_REQUEST"])
+          link = payload["additionalLinks"][0]
+
+          print("additionalLinks[0].class:", link["class"])
+          print("additionalLinks[0].id:", link["id"])
+          print("additionalLinks[0].id type:", type(link["id"]).__name__)
+          PY
 
           response_file=$(mktemp)
 
@@ -874,18 +862,55 @@ jobs:
             exit 1
           fi
 
-          linked_task_id=$(jq -r \
-            --arg taskId "$AC_TASK_ID" \
-            '.transportForm.linkedBusinessTasks[]?
-             | select((.id | tostring) == $taskId)
-             | .id' \
-            "$response_file" |
-            head -n 1)
+          # Python preserves and compares the full 20-digit integer exactly.
+          linked_task_id=$(
+            AC_TASK_ID="$AC_TASK_ID" \
+            RESPONSE_FILE="$response_file" \
+            python3 - <<'PY'
+          import json
+          import os
+
+          expected = int(os.environ["AC_TASK_ID"])
+
+          with open(os.environ["RESPONSE_FILE"], encoding="utf-8") as file:
+              response = json.load(file)
+
+          tasks = response.get("transportForm", {}).get(
+              "linkedBusinessTasks",
+              []
+          )
+
+          for task in tasks:
+              try:
+                  current_id = int(task.get("id"))
+              except (TypeError, ValueError):
+                  continue
+
+              if current_id == expected:
+                  print(task["id"])
+                  break
+          PY
+          )
 
           if [[ -z "$linked_task_id" ]]; then
             echo "The generated defaults do not contain Business Task $AC_TASK_ID."
-            echo "Returned linkedBusinessTasks:"
-            jq '.transportForm.linkedBusinessTasks' "$response_file"
+            echo "Returned linked Business Task IDs:"
+
+            RESPONSE_FILE="$response_file" python3 - <<'PY'
+          import json
+          import os
+
+          with open(os.environ["RESPONSE_FILE"], encoding="utf-8") as file:
+              response = json.load(file)
+
+          tasks = response.get("transportForm", {}).get(
+              "linkedBusinessTasks",
+              []
+          )
+
+          print([task.get("id") for task in tasks])
+          PY
+
             rm -f "$response_file"
             exit 1
           fi
@@ -899,7 +924,7 @@ jobs:
           echo "request_id=$request_id" >> "$GITHUB_OUTPUT"
 
       # ------------------------------------------------------------------------
-      # Save the form returned by ActiveControl
+      # Save the ActiveControl-generated form
       # ------------------------------------------------------------------------
       - name: Create Transport Form
         id: create-form
@@ -910,13 +935,24 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Preserve the exact ActiveControl-generated creation model.
           jq '
             {
               transportForm: .transportForm,
-              attachments: (.attachments // []),
-              dependencies: (.dependencies // []),
-              manualSteps: (.manualSteps // []),
+
+              attachments: (
+                .attachments //
+                []
+              ),
+
+              dependencies: (
+                .dependencies //
+                []
+              ),
+
+              manualSteps: (
+                .manualSteps //
+                []
+              ),
 
               relatedRequests: (
                 .relatedRequests //
@@ -942,13 +978,34 @@ jobs:
             exit 1
           fi
 
-          linked_task_id=$(jq -r \
-            --arg taskId "$AC_TASK_ID" \
-            '.transportForm.linkedBusinessTasks[]?
-             | select((.id | tostring) == $taskId)
-             | .id' \
-            create-form-payload.json |
-            head -n 1)
+          linked_task_id=$(
+            AC_TASK_ID="$AC_TASK_ID" \
+            RESPONSE_FILE="create-form-payload.json" \
+            python3 - <<'PY'
+          import json
+          import os
+
+          expected = int(os.environ["AC_TASK_ID"])
+
+          with open(os.environ["RESPONSE_FILE"], encoding="utf-8") as file:
+              payload = json.load(file)
+
+          tasks = payload.get("transportForm", {}).get(
+              "linkedBusinessTasks",
+              []
+          )
+
+          for task in tasks:
+              try:
+                  current_id = int(task.get("id"))
+              except (TypeError, ValueError):
+                  continue
+
+              if current_id == expected:
+                  print(task["id"])
+                  break
+          PY
+          )
 
           if [[ -z "$linked_task_id" ]]; then
             echo "Business Task $AC_TASK_ID is missing from final form payload."
@@ -993,9 +1050,6 @@ jobs:
           echo "Transport Form created successfully: $form_id"
           echo "form_id=$form_id" >> "$GITHUB_OUTPUT"
 
-      # ------------------------------------------------------------------------
-      # Summary
-      # ------------------------------------------------------------------------
       - name: Write Transport Form summary
         shell: bash
         run: |

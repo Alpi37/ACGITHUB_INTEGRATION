@@ -122,7 +122,6 @@ jobs:
           }
 
           trap cleanup EXIT
-
           mkdir -p "$package_snapshot"
 
           declare -A entity_sets=(
@@ -200,7 +199,6 @@ jobs:
                 tr -c 'A-Za-z0-9_.-' '_')
 
               artifact_directory="${package_snapshot}/${safe_entity_set}/${safe_artifact_id}"
-
               mkdir -p "$artifact_directory"
 
               if ! unzip -q -o "$zip_file" -d "$artifact_directory"; then
@@ -570,7 +568,6 @@ jobs:
                   caption: "",
                   roleFunctionId: ""
                 },
-
                 oneOffDateTime: ""
               },
 
@@ -694,6 +691,8 @@ jobs:
             AC_TASK_ID \
             AC_TASK_REFERENCE \
             AC_TASK_CAPTION \
+            AC_TASK_DESCRIPTION \
+            AC_TASK_CREATION_TIME \
             PACKAGE_ID \
             GIT_COMMIT
           do
@@ -707,11 +706,6 @@ jobs:
             echo "ActiveControl Task ID is not numeric: $AC_TASK_ID"
             exit 1
           fi
-
-          echo "Business Task: $AC_TASK_ID"
-          echo "Reference:     $AC_TASK_REFERENCE"
-          echo "Package:       $PACKAGE_ID"
-          echo "Commit:        $GIT_COMMIT"
 
       - name: Login to ActiveControl
         id: ac-login
@@ -761,10 +755,8 @@ jobs:
           echo "::add-mask::$ac_token"
           echo "token=$ac_token" >> "$GITHUB_OUTPUT"
 
-          echo "ActiveControl login successful."
-
       # ------------------------------------------------------------------------
-      # Initialize new form using exact integer BT ID
+      # Initialize server-generated Request and Form defaults
       # ------------------------------------------------------------------------
       - name: Get new Transport Form defaults
         id: form-defaults
@@ -776,8 +768,6 @@ jobs:
 
           request_text="CPI ${PACKAGE_ID} ${AC_TASK_REFERENCE}"
 
-          # Python is used here because the ActiveControl ID is a 20-digit integer.
-          # jq stores numbers as IEEE-754 doubles and can lose precision.
           defaults_request=$(
             AC_TASK_ID="$AC_TASK_ID" \
             REQUEST_TEXT="$request_text" \
@@ -785,13 +775,10 @@ jobs:
           import json
           import os
 
-          task_id = int(os.environ["AC_TASK_ID"])
-          request_text = os.environ["REQUEST_TEXT"]
-
           payload = {
               "additionalLinks": [
                   {
-                      "id": task_id,
+                      "id": int(os.environ["AC_TASK_ID"]),
                       "class": "TASK",
                       "ctmsDetails": {
                           "createdAt": "",
@@ -800,29 +787,12 @@ jobs:
                       }
                   }
               ],
-              "description": request_text
+              "description": os.environ["REQUEST_TEXT"]
           }
 
           print(json.dumps(payload, separators=(",", ":")))
           PY
           )
-
-          echo "Requesting ActiveControl form defaults:"
-          echo "  Business Task: $AC_TASK_ID"
-          echo "  Description:   $request_text"
-
-          # Safe diagnostic: shows the numeric type and value, but no credentials.
-          DEFAULTS_REQUEST="$defaults_request" python3 - <<'PY'
-          import json
-          import os
-
-          payload = json.loads(os.environ["DEFAULTS_REQUEST"])
-          link = payload["additionalLinks"][0]
-
-          print("additionalLinks[0].class:", link["class"])
-          print("additionalLinks[0].id:", link["id"])
-          print("additionalLinks[0].id type:", type(link["id"]).__name__)
-          PY
 
           response_file=$(mktemp)
 
@@ -855,6 +825,14 @@ jobs:
             '.transportForm.requestId // empty' \
             "$response_file")
 
+          request_description=$(jq -r \
+            '.transportForm.requestDescription // empty' \
+            "$response_file")
+
+          details_description=$(jq -r \
+            '.transportForm.requestDetails.description // empty' \
+            "$response_file")
+
           if [[ -z "$request_id" ]]; then
             echo "ActiveControl returned no generated requestId."
             jq . "$response_file"
@@ -862,55 +840,13 @@ jobs:
             exit 1
           fi
 
-          # Python preserves and compares the full 20-digit integer exactly.
-          linked_task_id=$(
-            AC_TASK_ID="$AC_TASK_ID" \
-            RESPONSE_FILE="$response_file" \
-            python3 - <<'PY'
-          import json
-          import os
-
-          expected = int(os.environ["AC_TASK_ID"])
-
-          with open(os.environ["RESPONSE_FILE"], encoding="utf-8") as file:
-              response = json.load(file)
-
-          tasks = response.get("transportForm", {}).get(
-              "linkedBusinessTasks",
-              []
-          )
-
-          for task in tasks:
-              try:
-                  current_id = int(task.get("id"))
-              except (TypeError, ValueError):
-                  continue
-
-              if current_id == expected:
-                  print(task["id"])
-                  break
-          PY
-          )
-
-          if [[ -z "$linked_task_id" ]]; then
-            echo "The generated defaults do not contain Business Task $AC_TASK_ID."
-            echo "Returned linked Business Task IDs:"
-
-            RESPONSE_FILE="$response_file" python3 - <<'PY'
-          import json
-          import os
-
-          with open(os.environ["RESPONSE_FILE"], encoding="utf-8") as file:
-              response = json.load(file)
-
-          tasks = response.get("transportForm", {}).get(
-              "linkedBusinessTasks",
-              []
-          )
-
-          print([task.get("id") for task in tasks])
-          PY
-
+          if [[ -z "$request_description" || -z "$details_description" ]]; then
+            echo "ActiveControl returned an empty request description."
+            jq '{
+              requestId: .transportForm.requestId,
+              requestDescription: .transportForm.requestDescription,
+              requestDetailsDescription: .transportForm.requestDetails.description
+            }' "$response_file"
             rm -f "$response_file"
             exit 1
           fi
@@ -918,13 +854,11 @@ jobs:
           cp "$response_file" form-defaults.json
           rm -f "$response_file"
 
-          echo "ActiveControl generated request: $request_id"
-          echo "Linked Business Task: $linked_task_id"
-
+          echo "ActiveControl generated draft: $request_id"
           echo "request_id=$request_id" >> "$GITHUB_OUTPUT"
 
       # ------------------------------------------------------------------------
-      # Save the ActiveControl-generated form
+      # Add Job 2 BT to the defaults and create the Transport Form
       # ------------------------------------------------------------------------
       - name: Create Transport Form
         id: create-form
@@ -935,40 +869,178 @@ jobs:
         run: |
           set -euo pipefail
 
-          jq '
-            {
-              transportForm: .transportForm,
+          AC_TASK_ID="$AC_TASK_ID" \
+          AC_TASK_REFERENCE="$AC_TASK_REFERENCE" \
+          AC_TASK_CAPTION="$AC_TASK_CAPTION" \
+          AC_TASK_DESCRIPTION="$AC_TASK_DESCRIPTION" \
+          AC_TASK_CREATION_TIME="$AC_TASK_CREATION_TIME" \
+          python3 - <<'PY'
+          import json
+          import os
 
-              attachments: (
-                .attachments //
-                []
-              ),
+          with open("form-defaults.json", encoding="utf-8") as file:
+              payload = json.load(file)
 
-              dependencies: (
-                .dependencies //
-                []
-              ),
+          task_id = int(os.environ["AC_TASK_ID"])
 
-              manualSteps: (
-                .manualSteps //
-                []
-              ),
+          new_task = {
+              "id": task_id,
+              "caption": os.environ["AC_TASK_CAPTION"],
+              "reference": os.environ["AC_TASK_REFERENCE"],
 
-              relatedRequests: (
-                .relatedRequests //
-                {
-                  relatedTocs: [],
-                  relatedBackups: [],
-                  relatedMerges: [],
-                  relatedManualActivities: [],
-                  relatedCtmsRequests: []
-                }
+              "group": {
+                  "groupId": "",
+                  "caption": ""
+              },
+
+              "type": {
+                  "typeId": "10026072400000000014",
+                  "caption": "JIRA - Story"
+              },
+
+              "tester": {
+                  "uname": "AYILDIRIM",
+                  "fullName": "AYILDIRIM",
+                  "initials": "A"
+              },
+
+              "priority": {
+                  "id": "2",
+                  "caption": "Normal"
+              },
+
+              "project": {
+                  "projectId": "10026080400000000033",
+                  "caption": "Weekly Release"
+              },
+
+              "locked": False,
+
+              "deploymentStatus": {
+                  "statusId": "",
+                  "caption": "",
+                  "statusIsOverridden": False
+              },
+
+              "planningStatus": {
+                  "statusId": "",
+                  "caption": "",
+                  "statusIsOverridden": False
+              },
+
+              "testingStatus": {
+                  "id": "",
+                  "caption": ""
+              },
+
+              "ragStatuses": {
+                  "statuses": [],
+                  "objectCount": 0,
+                  "keyCount": 0
+              },
+
+              "creationDateTime": os.environ["AC_TASK_CREATION_TIME"],
+
+              "createdBy": {
+                  "uname": "AYILDIRIM",
+                  "fullName": "AYILDIRIM",
+                  "initials": "A"
+              },
+
+              "description": os.environ["AC_TASK_DESCRIPTION"],
+              "customFields": [],
+              "relationships": [],
+              "dependencies": []
+          }
+
+          transport_form = payload["transportForm"]
+
+          linked_tasks = transport_form.get("linkedBusinessTasks") or []
+
+          if not any(
+              str(task.get("id")) == str(task_id)
+              for task in linked_tasks
+          ):
+              linked_tasks.append(new_task)
+
+          transport_form["linkedBusinessTasks"] = linked_tasks
+
+          # Match the successful browser POST model.
+          request_details = transport_form.setdefault(
+              "requestDetails",
+              {}
+          )
+
+          request_details["hasTransportForm"] = True
+
+          # ActiveControl 9.60 requires this property.
+          related_requests = payload.setdefault(
+              "relatedRequests",
+              {}
+          )
+
+          related_requests.setdefault(
+              "relatedTocs",
+              []
+          )
+
+          related_requests.setdefault(
+              "relatedBackups",
+              []
+          )
+
+          related_requests.setdefault(
+              "relatedMerges",
+              []
+          )
+
+          related_requests.setdefault(
+              "relatedManualActivities",
+              []
+          )
+
+          related_requests.setdefault(
+              "relatedCtmsRequests",
+              []
+          )
+
+          payload.setdefault("attachments", [])
+          payload.setdefault("dependencies", [])
+          payload.setdefault("manualSteps", [])
+
+          # Response-only authorization metadata is not part of POST /forms.
+          payload.pop("formAuthorizedActions", None)
+
+          with open(
+              "create-form-payload.json",
+              "w",
+              encoding="utf-8"
+          ) as file:
+              json.dump(
+                  payload,
+                  file,
+                  separators=(",", ":")
               )
-            }
-          ' form-defaults.json > create-form-payload.json
+          PY
 
           payload_request_id=$(jq -r \
             '.transportForm.requestId // empty' \
+            create-form-payload.json)
+
+          request_description=$(jq -r \
+            '.transportForm.requestDescription // empty' \
+            create-form-payload.json)
+
+          details_description=$(jq -r \
+            '.transportForm.requestDetails.description // empty' \
+            create-form-payload.json)
+
+          has_transport_form=$(jq -r \
+            '.transportForm.requestDetails.hasTransportForm' \
+            create-form-payload.json)
+
+          related_manual_activities_type=$(jq -r \
+            '.relatedRequests.relatedManualActivities | type' \
             create-form-payload.json)
 
           if [[ "$payload_request_id" != "$GENERATED_REQUEST_ID" ]]; then
@@ -978,19 +1050,36 @@ jobs:
             exit 1
           fi
 
+          if [[ -z "$request_description" || -z "$details_description" ]]; then
+            echo "Request description is empty in the final payload."
+            exit 1
+          fi
+
+          if [[ "$has_transport_form" != "true" ]]; then
+            echo "requestDetails.hasTransportForm is not true."
+            exit 1
+          fi
+
+          if [[ "$related_manual_activities_type" != "array" ]]; then
+            echo "relatedRequests.relatedManualActivities is missing."
+            exit 1
+          fi
+
           linked_task_id=$(
             AC_TASK_ID="$AC_TASK_ID" \
-            RESPONSE_FILE="create-form-payload.json" \
             python3 - <<'PY'
           import json
           import os
 
           expected = int(os.environ["AC_TASK_ID"])
 
-          with open(os.environ["RESPONSE_FILE"], encoding="utf-8") as file:
+          with open(
+              "create-form-payload.json",
+              encoding="utf-8"
+          ) as file:
               payload = json.load(file)
 
-          tasks = payload.get("transportForm", {}).get(
+          tasks = payload["transportForm"].get(
               "linkedBusinessTasks",
               []
           )
@@ -1008,13 +1097,16 @@ jobs:
           )
 
           if [[ -z "$linked_task_id" ]]; then
-            echo "Business Task $AC_TASK_ID is missing from final form payload."
+            echo "Business Task $AC_TASK_ID is missing from final payload."
             exit 1
           fi
 
           echo "Creating Transport Form:"
-          echo "  Request ID:    $payload_request_id"
-          echo "  Business Task: $linked_task_id"
+          echo "  Request ID:           $payload_request_id"
+          echo "  Request description:  $request_description"
+          echo "  Business Task:        $linked_task_id"
+          echo "  hasTransportForm:     $has_transport_form"
+          echo "  AC 9.60 manual links: present"
 
           response_file=$(mktemp)
 
@@ -1043,12 +1135,100 @@ jobs:
              empty' \
             "$response_file")
 
-          rm -f "$response_file"
-
           form_id="${returned_form_id:-$GENERATED_REQUEST_ID}"
+
+          rm -f "$response_file"
 
           echo "Transport Form created successfully: $form_id"
           echo "form_id=$form_id" >> "$GITHUB_OUTPUT"
+
+      # ------------------------------------------------------------------------
+      # Verify persistence and BT link
+      # ------------------------------------------------------------------------
+      - name: Verify Transport Form
+        shell: bash
+        env:
+          AC_TOKEN: ${{ steps.ac-login.outputs.token }}
+          FORM_ID: ${{ steps.create-form.outputs.form_id }}
+        run: |
+          set -euo pipefail
+
+          response_file=$(mktemp)
+
+          http_code=$(curl -sS \
+            -o "$response_file" \
+            -w "%{http_code}" \
+            -X GET \
+            "${AC_BASE_URL}/api/forms/${FORM_ID}?refresh=true" \
+            -H "Accept: application/json" \
+            -H "Cookie: wp-access-token=${AC_TOKEN}" \
+            -H "Authorization: Bearer ${AC_TOKEN}")
+
+          if [[ ! "$http_code" =~ ^2 ]]; then
+            echo "Transport Form verification failed with HTTP $http_code"
+            cat "$response_file"
+            rm -f "$response_file"
+            exit 1
+          fi
+
+          verification_result=$(
+            AC_TASK_ID="$AC_TASK_ID" \
+            RESPONSE_FILE="$response_file" \
+            python3 - <<'PY'
+          import json
+          import os
+
+          expected_task = int(os.environ["AC_TASK_ID"])
+
+          with open(os.environ["RESPONSE_FILE"], encoding="utf-8") as file:
+              response = json.load(file)
+
+          form = response.get("transportForm", {})
+          details = form.get("requestDetails", {})
+          linked_tasks = form.get("linkedBusinessTasks", [])
+
+          has_form = details.get("hasTransportForm") is True
+
+          has_task = False
+
+          for task in linked_tasks:
+              try:
+                  current_id = int(task.get("id"))
+              except (TypeError, ValueError):
+                  continue
+
+              if current_id == expected_task:
+                  has_task = True
+                  break
+
+          if has_form and has_task:
+              print("valid")
+          elif not has_form:
+              print("missing-form")
+          else:
+              print("missing-task")
+          PY
+          )
+
+          rm -f "$response_file"
+
+          case "$verification_result" in
+            valid)
+              echo "Transport Form is persisted and linked to Business Task."
+              ;;
+            missing-form)
+              echo "Transport Request exists, but hasTransportForm is false."
+              exit 1
+              ;;
+            missing-task)
+              echo "Transport Form exists, but Business Task is not linked."
+              exit 1
+              ;;
+            *)
+              echo "Unexpected verification result: $verification_result"
+              exit 1
+              ;;
+          esac
 
       - name: Write Transport Form summary
         shell: bash
@@ -1061,4 +1241,5 @@ jobs:
             echo "- **Package:** \`$PACKAGE_ID\`"
             echo "- **Commit:** \`$GIT_COMMIT\`"
             echo "- **Transport Form:** \`${{ steps.create-form.outputs.form_id }}\`"
+            echo "- **Verification:** Persisted and linked"
           } >> "$GITHUB_STEP_SUMMARY"

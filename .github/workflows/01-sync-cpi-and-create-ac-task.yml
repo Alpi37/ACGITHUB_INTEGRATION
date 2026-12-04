@@ -822,7 +822,6 @@ jobs:
                 {
                   id: $taskId,
                   class: "TASK",
-
                   ctmsDetails: {
                     createdAt: "",
                     owner: "",
@@ -830,7 +829,6 @@ jobs:
                   }
                 }
               ],
-
               description: $description
             }')
 

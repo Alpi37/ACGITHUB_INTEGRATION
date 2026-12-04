@@ -954,6 +954,22 @@ jobs:
           }
 
           transport_form = payload["transportForm"]
+          # Assign the valid ActiveControl BTP path.
+          transport_form["locations"] = {
+              "isCompleted": False,
+              "caption": "KTN - BTP: Import into Design Time",
+              "path": {
+                  "pathId": 3,
+                  "caption": "BTP - Integration Suite (CPI)"
+              },
+              "locations": [
+                  {
+                      "target": 6,
+                      "location": "I",
+                      "caption": "KTN - BTP: Import into Design Time"
+                  }
+              ]
+          }
 
           linked_tasks = transport_form.get("linkedBusinessTasks") or []
 

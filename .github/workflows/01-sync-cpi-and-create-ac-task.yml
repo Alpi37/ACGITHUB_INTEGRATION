@@ -881,7 +881,7 @@ jobs:
           with open("form-defaults.json", encoding="utf-8") as file:
               payload = json.load(file)
 
-          task_id = int(os.environ["AC_TASK_ID"])
+          task_id = os.environ["AC_TASK_ID"]
 
           new_task = {
               "id": task_id,

@@ -1,0 +1,501 @@
+name: 02 - Deploy Approved CPI Commit
+
+on:
+  workflow_dispatch:
+    inputs:
+      package_id:
+        description: "Technical CPI package ID, for example FirstTest"
+        required: true
+        type: string
+
+      commit_sha:
+        description: "Approved Git commit SHA"
+        required: true
+        type: string
+
+      business_task_id:
+        description: "ActiveControl Business Task ID"
+        required: true
+        type: string
+
+      transport_form_id:
+        description: "ActiveControl Transport Form ID"
+        required: true
+        type: string
+
+      deploy_after_import:
+        description: "Deploy imported integration flows"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: target-cpi-${{ inputs.package_id }}
+  cancel-in-progress: false
+
+jobs:
+  deploy-approved-commit:
+    name: Import approved commit into Target CPI
+    runs-on: ubuntu-latest
+
+    env:
+      PACKAGE_ID: ${{ inputs.package_id }}
+      APPROVED_COMMIT: ${{ inputs.commit_sha }}
+      BUSINESS_TASK_ID: ${{ inputs.business_task_id }}
+      TRANSPORT_FORM_ID: ${{ inputs.transport_form_id }}
+      DEPLOY_AFTER_IMPORT: ${{ inputs.deploy_after_import }}
+
+      TARGET_CPI_TOKEN_URL: ${{ vars.TARGET_CPI_TOKEN_URL }}
+      TARGET_CPI_HOST: ${{ vars.TARGET_CPI_HOST }}
+      TARGET_CPI_CLIENT_ID: ${{ secrets.TARGET_CPI_CLIENT_ID }}
+      TARGET_CPI_CLIENT_SECRET: ${{ secrets.TARGET_CPI_CLIENT_SECRET }}
+
+    steps:
+      # ========================================================================
+      # CHECK OUT THE EXACT APPROVED COMMIT
+      # ========================================================================
+      - name: Validate deployment inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          missing=0
+
+          for variable in \
+            PACKAGE_ID \
+            APPROVED_COMMIT \
+            BUSINESS_TASK_ID \
+            TRANSPORT_FORM_ID \
+            TARGET_CPI_TOKEN_URL \
+            TARGET_CPI_HOST \
+            TARGET_CPI_CLIENT_ID \
+            TARGET_CPI_CLIENT_SECRET
+          do
+            if [[ -z "${!variable:-}" ]]; then
+              echo "Missing required value: $variable"
+              missing=1
+            fi
+          done
+
+          if [[ "$missing" -ne 0 ]]; then
+            exit 1
+          fi
+
+          if [[ ! "$APPROVED_COMMIT" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "Invalid commit SHA: $APPROVED_COMMIT"
+            echo "Expected a complete 40-character Git SHA."
+            exit 1
+          fi
+
+          if [[ ! "$BUSINESS_TASK_ID" =~ ^[0-9]+$ ]]; then
+            echo "Invalid ActiveControl Business Task ID: $BUSINESS_TASK_ID"
+            exit 1
+          fi
+
+          if [[ ! "$TRANSPORT_FORM_ID" =~ ^[A-Za-z0-9_-]+$ ]]; then
+            echo "Invalid ActiveControl Transport Form ID: $TRANSPORT_FORM_ID"
+            exit 1
+          fi
+
+          echo "Package:        $PACKAGE_ID"
+          echo "Approved SHA:   $APPROVED_COMMIT"
+          echo "Business Task:  $BUSINESS_TASK_ID"
+          echo "Transport Form: $TRANSPORT_FORM_ID"
+          echo "Deploy:         $DEPLOY_AFTER_IMPORT"
+
+      - name: Checkout approved Git commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.commit_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify checked-out commit and package
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          actual_commit=$(git rev-parse HEAD)
+
+          if [[ "$actual_commit" != "$APPROVED_COMMIT" ]]; then
+            echo "Checked-out commit does not match the approved commit."
+            echo "Expected: $APPROVED_COMMIT"
+            echo "Actual:   $actual_commit"
+            exit 1
+          fi
+
+          package_directory="integration-content/packages/$PACKAGE_ID"
+          iflow_directory="${package_directory}/IntegrationDesigntimeArtifacts"
+
+          if [[ ! -d "$package_directory" ]]; then
+            echo "Package snapshot does not exist in approved commit:"
+            echo "$package_directory"
+            exit 1
+          fi
+
+          if [[ ! -d "$iflow_directory" ]]; then
+            echo "No IntegrationDesigntimeArtifacts directory found:"
+            echo "$iflow_directory"
+            exit 1
+          fi
+
+          artifact_count=$(
+            find "$iflow_directory" \
+              -mindepth 1 \
+              -maxdepth 1 \
+              -type d |
+            wc -l |
+            tr -d ' '
+          )
+
+          if [[ "$artifact_count" -eq 0 ]]; then
+            echo "No integration flows found in package $PACKAGE_ID."
+            exit 1
+          fi
+
+          echo "Verified approved commit: $actual_commit"
+          echo "Integration flows found: $artifact_count"
+
+      # ========================================================================
+      # TARGET CPI AUTHENTICATION
+      # ========================================================================
+      - name: Get Target CPI access token
+        id: target-auth
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          response_file=$(mktemp)
+
+          http_code=$(curl -sS \
+            -o "$response_file" \
+            -w "%{http_code}" \
+            -X POST "$TARGET_CPI_TOKEN_URL" \
+            -H "Content-Type: application/x-www-form-urlencoded" \
+            --data-urlencode "grant_type=client_credentials" \
+            --data-urlencode "client_id=$TARGET_CPI_CLIENT_ID" \
+            --data-urlencode "client_secret=$TARGET_CPI_CLIENT_SECRET")
+
+          if [[ ! "$http_code" =~ ^2 ]]; then
+            echo "Target CPI authentication failed with HTTP $http_code"
+            cat "$response_file"
+            rm -f "$response_file"
+            exit 1
+          fi
+
+          access_token=$(jq -r '.access_token // empty' "$response_file")
+          rm -f "$response_file"
+
+          if [[ -z "$access_token" ]]; then
+            echo "Target CPI token service returned no access_token."
+            exit 1
+          fi
+
+          echo "::add-mask::$access_token"
+          echo "access_token=$access_token" >> "$GITHUB_OUTPUT"
+
+          echo "Target CPI authentication successful."
+
+      # ========================================================================
+      # CREATE ZIP BUNDLES FROM THE APPROVED GIT SNAPSHOT
+      # ========================================================================
+      - name: Build integration flow bundles
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          source_directory="integration-content/packages/$PACKAGE_ID/IntegrationDesigntimeArtifacts"
+          bundle_directory="$RUNNER_TEMP/cpi-bundles"
+
+          mkdir -p "$bundle_directory"
+
+          bundle_count=0
+
+          while IFS= read -r artifact_directory; do
+            metadata_file="${artifact_directory}/artifact-metadata.json"
+
+            if [[ ! -f "$metadata_file" ]]; then
+              echo "Missing artifact metadata:"
+              echo "$metadata_file"
+              exit 1
+            fi
+
+            artifact_id=$(jq -r '.artifactId // empty' "$metadata_file")
+
+            if [[ -z "$artifact_id" ]]; then
+              echo "artifactId missing in:"
+              echo "$metadata_file"
+              exit 1
+            fi
+
+            if [[ ! "$artifact_id" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+              echo "Unsupported artifact ID: $artifact_id"
+              exit 1
+            fi
+
+            bundle_file="${bundle_directory}/${artifact_id}.zip"
+
+            echo "Building bundle: $artifact_id"
+
+            (
+              cd "$artifact_directory"
+
+              # artifact-metadata.json was added by our GitHub workflow.
+              # It is not part of the original CPI artifact bundle.
+              find . \
+                -type f \
+                ! -name "artifact-metadata.json" \
+                -print0 |
+              sort -z |
+              xargs -0 zip -q "$bundle_file"
+            )
+
+            if [[ ! -s "$bundle_file" ]]; then
+              echo "Bundle is empty: $bundle_file"
+              exit 1
+            fi
+
+            unzip -tq "$bundle_file" >/dev/null
+
+            bundle_count=$((bundle_count + 1))
+
+          done < <(
+            find "$source_directory" \
+              -mindepth 1 \
+              -maxdepth 1 \
+              -type d \
+              -print |
+            sort
+          )
+
+          if [[ "$bundle_count" -eq 0 ]]; then
+            echo "No integration-flow bundles were built."
+            exit 1
+          fi
+
+          echo "Bundles built: $bundle_count"
+          echo "bundle_directory=$bundle_directory" >> "$GITHUB_OUTPUT"
+          echo "bundle_count=$bundle_count" >> "$GITHUB_OUTPUT"
+
+      # ========================================================================
+      # UPLOAD OR UPDATE INTEGRATION FLOWS
+      # ========================================================================
+      - name: Import integration flows into Target CPI
+        id: import
+        shell: bash
+        env:
+          TARGET_CPI_TOKEN: ${{ steps.target-auth.outputs.access_token }}
+          BUNDLE_DIRECTORY: ${{ steps.build.outputs.bundle_directory }}
+        run: |
+          set -euo pipefail
+
+          success_count=0
+          failure_count=0
+
+          encode_odata_key() {
+            local value="$1"
+
+            # OData string literals escape single quotes by doubling them.
+            printf "%s" "$value" |
+              sed "s/'/''/g"
+          }
+
+          while IFS= read -r bundle_file; do
+            artifact_id=$(basename "$bundle_file" .zip)
+            escaped_id=$(encode_odata_key "$artifact_id")
+
+            echo "Importing integration flow: $artifact_id"
+
+            artifact_content=$(
+              base64 -w 0 "$bundle_file"
+            )
+
+            payload_file=$(mktemp)
+
+            jq -n \
+              --arg name "$artifact_id" \
+              --arg content "$artifact_content" \
+              '{
+                Name: $name,
+                ArtifactContent: $content
+              }' > "$payload_file"
+
+            probe_file=$(mktemp)
+
+            probe_code=$(curl -sS \
+              -o "$probe_file" \
+              -w "%{http_code}" \
+              "${TARGET_CPI_HOST}/api/v1/IntegrationDesigntimeArtifacts(Id='${escaped_id}',Version='active')" \
+              -H "Authorization: Bearer $TARGET_CPI_TOKEN" \
+              -H "Accept: application/json")
+
+            case "$probe_code" in
+              200)
+                echo "Artifact exists. Updating active version."
+
+                response_file=$(mktemp)
+
+                import_code=$(curl -sS \
+                  -o "$response_file" \
+                  -w "%{http_code}" \
+                  -X PUT \
+                  "${TARGET_CPI_HOST}/api/v1/IntegrationDesigntimeArtifacts(Id='${escaped_id}',Version='active')" \
+                  -H "Authorization: Bearer $TARGET_CPI_TOKEN" \
+                  -H "Accept: application/json" \
+                  -H "Content-Type: application/json" \
+                  --data-binary @"$payload_file")
+                ;;
+
+              404)
+                echo "Artifact does not exist. Creating it in package $PACKAGE_ID."
+
+                response_file=$(mktemp)
+
+                import_code=$(curl -sS \
+                  -o "$response_file" \
+                  -w "%{http_code}" \
+                  -X POST \
+                  "${TARGET_CPI_HOST}/api/v1/IntegrationDesigntimeArtifacts" \
+                  -H "Authorization: Bearer $TARGET_CPI_TOKEN" \
+                  -H "Accept: application/json" \
+                  -H "Content-Type: application/json" \
+                  --data-binary @- <<JSON
+          {
+            "Id": "$(printf "%s" "$artifact_id" | sed 's/\\/\\\\/g; s/"/\\"/g')",
+            "Name": "$(printf "%s" "$artifact_id" | sed 's/\\/\\\\/g; s/"/\\"/g')",
+            "PackageId": "$(printf "%s" "$PACKAGE_ID" | sed 's/\\/\\\\/g; s/"/\\"/g')",
+            "ArtifactContent": "$artifact_content"
+          }
+          JSON
+          )
+                ;;
+
+              *)
+                echo "Failed to check artifact $artifact_id, HTTP $probe_code"
+                cat "$probe_file"
+                rm -f "$probe_file" "$payload_file"
+                exit 1
+                ;;
+            esac
+
+            rm -f "$probe_file" "$payload_file"
+
+            if [[ ! "$import_code" =~ ^2 ]]; then
+              echo "Import failed for $artifact_id, HTTP $import_code"
+              cat "$response_file"
+              failure_count=$((failure_count + 1))
+              rm -f "$response_file"
+              continue
+            fi
+
+            rm -f "$response_file"
+
+            echo "Imported successfully: $artifact_id"
+            success_count=$((success_count + 1))
+
+          done < <(
+            find "$BUNDLE_DIRECTORY" \
+              -maxdepth 1 \
+              -type f \
+              -name "*.zip" \
+              -print |
+            sort
+          )
+
+          echo "success_count=$success_count" >> "$GITHUB_OUTPUT"
+          echo "failure_count=$failure_count" >> "$GITHUB_OUTPUT"
+
+          if [[ "$failure_count" -ne 0 ]]; then
+            echo "$failure_count integration flow import(s) failed."
+            exit 1
+          fi
+
+      # ========================================================================
+      # OPTIONAL DEPLOYMENT
+      # ========================================================================
+      - name: Deploy imported integration flows
+        id: deploy
+        if: inputs.deploy_after_import
+        shell: bash
+        env:
+          TARGET_CPI_TOKEN: ${{ steps.target-auth.outputs.access_token }}
+          BUNDLE_DIRECTORY: ${{ steps.build.outputs.bundle_directory }}
+        run: |
+          set -euo pipefail
+
+          deployed_count=0
+          failure_count=0
+
+          while IFS= read -r bundle_file; do
+            artifact_id=$(basename "$bundle_file" .zip)
+
+            echo "Deploying integration flow: $artifact_id"
+
+            response_file=$(mktemp)
+
+            deploy_code=$(curl -sS \
+              -o "$response_file" \
+              -w "%{http_code}" \
+              -X POST \
+              "${TARGET_CPI_HOST}/api/v1/DeployIntegrationDesigntimeArtifact?Id=$(jq -rn --arg value "$artifact_id" '$value|@uri')&Version=active" \
+              -H "Authorization: Bearer $TARGET_CPI_TOKEN" \
+              -H "Accept: application/json")
+
+            if [[ ! "$deploy_code" =~ ^2 ]]; then
+              echo "Deployment request failed for $artifact_id, HTTP $deploy_code"
+              cat "$response_file"
+              failure_count=$((failure_count + 1))
+              rm -f "$response_file"
+              continue
+            fi
+
+            rm -f "$response_file"
+
+            echo "Deployment accepted: $artifact_id"
+            deployed_count=$((deployed_count + 1))
+
+          done < <(
+            find "$BUNDLE_DIRECTORY" \
+              -maxdepth 1 \
+              -type f \
+              -name "*.zip" \
+              -print |
+            sort
+          )
+
+          echo "deployed_count=$deployed_count" >> "$GITHUB_OUTPUT"
+          echo "failure_count=$failure_count" >> "$GITHUB_OUTPUT"
+
+          if [[ "$failure_count" -ne 0 ]]; then
+            echo "$failure_count deployment request(s) failed."
+            exit 1
+          fi
+
+      # ========================================================================
+      # RESULT
+      # ========================================================================
+      - name: Write deployment summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## Approved CPI deployment"
+            echo ""
+            echo "- **Package:** \`$PACKAGE_ID\`"
+            echo "- **Approved commit:** \`$APPROVED_COMMIT\`"
+            echo "- **ActiveControl Business Task:** \`$BUSINESS_TASK_ID\`"
+            echo "- **ActiveControl Transport Form:** \`$TRANSPORT_FORM_ID\`"
+            echo "- **Bundles built:** \`${{ steps.build.outputs.bundle_count || '0' }}\`"
+            echo "- **Flows imported:** \`${{ steps.import.outputs.success_count || '0' }}\`"
+            echo "- **Import failures:** \`${{ steps.import.outputs.failure_count || '0' }}\`"
+            echo "- **Deploy after import:** \`$DEPLOY_AFTER_IMPORT\`"
+
+            if [[ "$DEPLOY_AFTER_IMPORT" == "true" ]]; then
+              echo "- **Deployment requests accepted:** \`${{ steps.deploy.outputs.deployed_count || '0' }}\`"
+              echo "- **Deployment request failures:** \`${{ steps.deploy.outputs.failure_count || '0' }}\`"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

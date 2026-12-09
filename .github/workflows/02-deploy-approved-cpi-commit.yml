@@ -4,12 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       package_id:
-        description: "Technical CPI package ID, for example FirstTest"
+        description: "Technical CPI package ID"
         required: true
         type: string
 
       commit_sha:
-        description: "Approved Git commit SHA"
+        description: "Approved full Git commit SHA"
         required: true
         type: string
 
@@ -24,9 +24,9 @@ on:
         type: string
 
       deploy_after_import:
-        description: "Deploy imported integration flows"
+        description: "Deploy executable artifacts after import"
         required: true
-        default: true
+        default: false
         type: boolean
 
 permissions:
@@ -37,8 +37,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  deploy-approved-commit:
-    name: Import approved commit into Target CPI
+  import-and-deploy:
+    name: Import approved CPI content
     runs-on: ubuntu-latest
 
     env:
@@ -55,14 +55,12 @@ jobs:
 
     steps:
       # ========================================================================
-      # CHECK OUT THE EXACT APPROVED COMMIT
+      # INPUTS AND CHECKOUT
       # ========================================================================
-      - name: Validate deployment inputs
+      - name: Validate inputs
         shell: bash
         run: |
           set -euo pipefail
-
-          missing=0
 
           for variable in \
             PACKAGE_ID \
@@ -76,17 +74,12 @@ jobs:
           do
             if [[ -z "${!variable:-}" ]]; then
               echo "Missing required value: $variable"
-              missing=1
+              exit 1
             fi
           done
 
-          if [[ "$missing" -ne 0 ]]; then
-            exit 1
-          fi
-
           if [[ ! "$APPROVED_COMMIT" =~ ^[0-9a-fA-F]{40}$ ]]; then
-            echo "Invalid commit SHA: $APPROVED_COMMIT"
-            echo "Expected a complete 40-character Git SHA."
+            echo "The commit SHA must contain exactly 40 hexadecimal characters."
             exit 1
           fi
 
@@ -100,20 +93,15 @@ jobs:
             exit 1
           fi
 
-          echo "Package:        $PACKAGE_ID"
-          echo "Approved SHA:   $APPROVED_COMMIT"
-          echo "Business Task:  $BUSINESS_TASK_ID"
-          echo "Transport Form: $TRANSPORT_FORM_ID"
-          echo "Deploy:         $DEPLOY_AFTER_IMPORT"
-
-      - name: Checkout approved Git commit
+      - name: Checkout approved commit
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.commit_sha }}
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Verify checked-out commit and package
+      - name: Verify approved commit and package snapshot
+        id: verify
         shell: bash
         run: |
           set -euo pipefail
@@ -122,56 +110,51 @@ jobs:
 
           if [[ "$actual_commit" != "$APPROVED_COMMIT" ]]; then
             echo "Checked-out commit does not match the approved commit."
-            echo "Expected: $APPROVED_COMMIT"
+            echo "Approved: $APPROVED_COMMIT"
             echo "Actual:   $actual_commit"
             exit 1
           fi
 
           package_directory="integration-content/packages/$PACKAGE_ID"
-          iflow_directory="${package_directory}/IntegrationDesigntimeArtifacts"
 
           if [[ ! -d "$package_directory" ]]; then
-            echo "Package snapshot does not exist in approved commit:"
+            echo "Package snapshot does not exist:"
             echo "$package_directory"
             exit 1
           fi
 
-          if [[ ! -d "$iflow_directory" ]]; then
-            echo "No IntegrationDesigntimeArtifacts directory found:"
-            echo "$iflow_directory"
-            exit 1
-          fi
-
           artifact_count=$(
-            find "$iflow_directory" \
-              -mindepth 1 \
-              -maxdepth 1 \
-              -type d |
+            find "$package_directory" \
+              -type f \
+              -name artifact-metadata.json |
             wc -l |
             tr -d ' '
           )
 
           if [[ "$artifact_count" -eq 0 ]]; then
-            echo "No integration flows found in package $PACKAGE_ID."
+            echo "No artifact metadata files found for package $PACKAGE_ID."
             exit 1
           fi
 
-          echo "Verified approved commit: $actual_commit"
-          echo "Integration flows found: $artifact_count"
+          echo "actual_commit=$actual_commit" >> "$GITHUB_OUTPUT"
+          echo "artifact_count=$artifact_count" >> "$GITHUB_OUTPUT"
+
+          echo "Approved commit verified: $actual_commit"
+          echo "Artifacts found: $artifact_count"
 
       # ========================================================================
-      # TARGET CPI AUTHENTICATION
+      # OAUTH AND CSRF
       # ========================================================================
-      - name: Get Target CPI access token
-        id: target-auth
+      - name: Authenticate to Target CPI
+        id: auth
         shell: bash
         run: |
           set -euo pipefail
 
-          response_file=$(mktemp)
+          token_response=$(mktemp)
 
           http_code=$(curl -sS \
-            -o "$response_file" \
+            -o "$token_response" \
             -w "%{http_code}" \
             -X POST "$TARGET_CPI_TOKEN_URL" \
             -H "Content-Type: application/x-www-form-urlencoded" \
@@ -181,321 +164,776 @@ jobs:
 
           if [[ ! "$http_code" =~ ^2 ]]; then
             echo "Target CPI authentication failed with HTTP $http_code"
-            cat "$response_file"
-            rm -f "$response_file"
+            cat "$token_response"
+            rm -f "$token_response"
             exit 1
           fi
 
-          access_token=$(jq -r '.access_token // empty' "$response_file")
-          rm -f "$response_file"
+          access_token=$(jq -r '.access_token // empty' "$token_response")
+          rm -f "$token_response"
 
           if [[ -z "$access_token" ]]; then
-            echo "Target CPI token service returned no access_token."
+            echo "OAuth response contained no access_token."
             exit 1
           fi
 
           echo "::add-mask::$access_token"
           echo "access_token=$access_token" >> "$GITHUB_OUTPUT"
 
-          echo "Target CPI authentication successful."
+      - name: Get Target CPI CSRF token
+        id: csrf
+        shell: bash
+        env:
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          set -euo pipefail
+
+          headers_file=$(mktemp)
+          body_file=$(mktemp)
+          cookie_file="$RUNNER_TEMP/cpi-cookies.txt"
+
+          http_code=$(curl -sS \
+            -D "$headers_file" \
+            -o "$body_file" \
+            -w "%{http_code}" \
+            -c "$cookie_file" \
+            "${TARGET_CPI_HOST}/api/v1/" \
+            -H "Authorization: Bearer $ACCESS_TOKEN" \
+            -H "Accept: application/json" \
+            -H "X-CSRF-Token: Fetch")
+
+          if [[ ! "$http_code" =~ ^2 ]]; then
+            echo "CSRF token retrieval failed with HTTP $http_code"
+            cat "$body_file"
+            rm -f "$headers_file" "$body_file"
+            exit 1
+          fi
+
+          csrf_token=$(
+            awk '
+              BEGIN { IGNORECASE=1 }
+              /^x-csrf-token:/ {
+                sub(/\r$/, "", $0)
+                sub(/^[^:]*:[[:space:]]*/, "", $0)
+                print
+              }
+            ' "$headers_file" |
+            tail -n 1
+          )
+
+          rm -f "$headers_file" "$body_file"
+
+          if [[ -z "$csrf_token" ]]; then
+            echo "Target CPI returned no X-CSRF-Token."
+            exit 1
+          fi
+
+          echo "::add-mask::$csrf_token"
+          echo "csrf_token=$csrf_token" >> "$GITHUB_OUTPUT"
+          echo "cookie_file=$cookie_file" >> "$GITHUB_OUTPUT"
 
       # ========================================================================
-      # CREATE ZIP BUNDLES FROM THE APPROVED GIT SNAPSHOT
+      # PACKAGE
       # ========================================================================
-      - name: Build integration flow bundles
+      - name: Ensure target package exists
+        id: package
+        shell: bash
+        env:
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          CSRF_TOKEN: ${{ steps.csrf.outputs.csrf_token }}
+          COOKIE_FILE: ${{ steps.csrf.outputs.cookie_file }}
+        run: |
+          set -euo pipefail
+
+          escaped_package_id=$(printf "%s" "$PACKAGE_ID" | sed "s/'/''/g")
+          response_file=$(mktemp)
+
+          get_code=$(curl -sS \
+            -o "$response_file" \
+            -w "%{http_code}" \
+            "${TARGET_CPI_HOST}/api/v1/IntegrationPackages('${escaped_package_id}')" \
+            -H "Authorization: Bearer $ACCESS_TOKEN" \
+            -H "Accept: application/json")
+
+          case "$get_code" in
+            200)
+              echo "Target package already exists: $PACKAGE_ID"
+              echo "created=false" >> "$GITHUB_OUTPUT"
+              ;;
+
+            404)
+              echo "Target package does not exist. Creating $PACKAGE_ID."
+
+              package_payload=$(jq -n \
+                --arg id "$PACKAGE_ID" \
+                --arg name "$PACKAGE_ID" \
+                --arg description "Created by GitHub Actions from approved commit $APPROVED_COMMIT" \
+                --arg shortText "GitHub-managed CPI package" \
+                '{
+                  Id: $id,
+                  Name: $name,
+                  Description: $description,
+                  ShortText: $shortText,
+                  SupportedPlatform: "SAP Cloud Integration"
+                }')
+
+              create_code=$(curl -sS \
+                -o "$response_file" \
+                -w "%{http_code}" \
+                -X POST \
+                "${TARGET_CPI_HOST}/api/v1/IntegrationPackages" \
+                -H "Authorization: Bearer $ACCESS_TOKEN" \
+                -H "Accept: application/json" \
+                -H "Content-Type: application/json" \
+                -H "X-CSRF-Token: $CSRF_TOKEN" \
+                -b "$COOKIE_FILE" \
+                -c "$COOKIE_FILE" \
+                -d "$package_payload")
+
+              if [[ "$create_code" != "201" ]]; then
+                echo "Target package creation failed with HTTP $create_code"
+                cat "$response_file"
+                rm -f "$response_file"
+                exit 1
+              fi
+
+              echo "Target package created: $PACKAGE_ID"
+              echo "created=true" >> "$GITHUB_OUTPUT"
+              ;;
+
+            *)
+              echo "Target package lookup failed with HTTP $get_code"
+              cat "$response_file"
+              rm -f "$response_file"
+              exit 1
+              ;;
+          esac
+
+          rm -f "$response_file"
+
+      # ========================================================================
+      # BUILD ARTIFACT BUNDLES
+      # ========================================================================
+      - name: Build all artifact bundles
         id: build
         shell: bash
         run: |
           set -euo pipefail
 
-          source_directory="integration-content/packages/$PACKAGE_ID/IntegrationDesigntimeArtifacts"
-          bundle_directory="$RUNNER_TEMP/cpi-bundles"
+          package_directory="integration-content/packages/$PACKAGE_ID"
+          bundle_root="$RUNNER_TEMP/cpi-bundles"
 
-          mkdir -p "$bundle_directory"
+          rm -rf "$bundle_root"
+          mkdir -p "$bundle_root"
 
-          bundle_count=0
-
-          while IFS= read -r artifact_directory; do
-            metadata_file="${artifact_directory}/artifact-metadata.json"
-
-            if [[ ! -f "$metadata_file" ]]; then
-              echo "Missing artifact metadata:"
-              echo "$metadata_file"
-              exit 1
-            fi
-
-            artifact_id=$(jq -r '.artifactId // empty' "$metadata_file")
-
-            if [[ -z "$artifact_id" ]]; then
-              echo "artifactId missing in:"
-              echo "$metadata_file"
-              exit 1
-            fi
-
-            if [[ ! "$artifact_id" =~ ^[A-Za-z0-9_.-]+$ ]]; then
-              echo "Unsupported artifact ID: $artifact_id"
-              exit 1
-            fi
-
-            bundle_file="${bundle_directory}/${artifact_id}.zip"
-
-            echo "Building bundle: $artifact_id"
-
-            (
-              cd "$artifact_directory"
-
-              # artifact-metadata.json was added by our GitHub workflow.
-              # It is not part of the original CPI artifact bundle.
-              find . \
-                -type f \
-                ! -name "artifact-metadata.json" \
-                -print0 |
-              sort -z |
-              xargs -0 zip -q "$bundle_file"
-            )
-
-            if [[ ! -s "$bundle_file" ]]; then
-              echo "Bundle is empty: $bundle_file"
-              exit 1
-            fi
-
-            unzip -tq "$bundle_file" >/dev/null
-
-            bundle_count=$((bundle_count + 1))
-
-          done < <(
-            find "$source_directory" \
-              -mindepth 1 \
-              -maxdepth 1 \
-              -type d \
-              -print |
-            sort
+          supported_entity_sets=(
+            IntegrationDesigntimeArtifacts
+            MessageMappingDesigntimeArtifacts
+            ValueMappingDesigntimeArtifacts
+            ScriptCollectionDesigntimeArtifacts
+            MessageTypeDesigntimeArtifacts
+            FaultMessageTypeDesigntimeArtifacts
+            DataTypeDesigntimeArtifacts
+            ServiceInterfaceDesigntimeArtifacts
           )
 
-          if [[ "$bundle_count" -eq 0 ]]; then
-            echo "No integration-flow bundles were built."
+          total_bundles=0
+
+          for entity_set in "${supported_entity_sets[@]}"; do
+            source_root="${package_directory}/${entity_set}"
+
+            if [[ ! -d "$source_root" ]]; then
+              echo "No artifacts for $entity_set."
+              continue
+            fi
+
+            target_root="${bundle_root}/${entity_set}"
+            mkdir -p "$target_root"
+
+            while IFS= read -r artifact_directory; do
+              metadata_file="${artifact_directory}/artifact-metadata.json"
+
+              if [[ ! -f "$metadata_file" ]]; then
+                echo "Missing metadata: $metadata_file"
+                exit 1
+              fi
+
+              artifact_id=$(jq -r '.artifactId // empty' "$metadata_file")
+
+              if [[ -z "$artifact_id" ]]; then
+                echo "artifactId missing in $metadata_file"
+                exit 1
+              fi
+
+              if [[ ! "$artifact_id" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+                echo "Unsupported artifact ID: $artifact_id"
+                exit 1
+              fi
+
+              bundle_file="${target_root}/${artifact_id}.zip"
+
+              (
+                cd "$artifact_directory"
+
+                mapfile -d '' files < <(
+                  find . \
+                    -type f \
+                    ! -name artifact-metadata.json \
+                    -print0 |
+                  sort -z
+                )
+
+                if [[ "${#files[@]}" -eq 0 ]]; then
+                  echo "No source files found in $artifact_directory"
+                  exit 1
+                fi
+
+                zip -q "$bundle_file" "${files[@]}"
+              )
+
+              unzip -tq "$bundle_file" >/dev/null
+
+              cp "$metadata_file" \
+                "${target_root}/${artifact_id}.metadata.json"
+
+              total_bundles=$((total_bundles + 1))
+
+              echo "Built $entity_set/$artifact_id"
+
+            done < <(
+              find "$source_root" \
+                -mindepth 1 \
+                -maxdepth 1 \
+                -type d \
+                -print |
+              sort
+            )
+          done
+
+          if [[ "$total_bundles" -eq 0 ]]; then
+            echo "No artifact bundles were built."
             exit 1
           fi
 
-          echo "Bundles built: $bundle_count"
-          echo "bundle_directory=$bundle_directory" >> "$GITHUB_OUTPUT"
-          echo "bundle_count=$bundle_count" >> "$GITHUB_OUTPUT"
+          echo "bundle_root=$bundle_root" >> "$GITHUB_OUTPUT"
+          echo "total_bundles=$total_bundles" >> "$GITHUB_OUTPUT"
 
       # ========================================================================
-      # UPLOAD OR UPDATE INTEGRATION FLOWS
+      # IMPORT OR UPDATE ALL ARTIFACT TYPES
       # ========================================================================
-      - name: Import integration flows into Target CPI
+      - name: Import all artifacts
         id: import
         shell: bash
         env:
-          TARGET_CPI_TOKEN: ${{ steps.target-auth.outputs.access_token }}
-          BUNDLE_DIRECTORY: ${{ steps.build.outputs.bundle_directory }}
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          CSRF_TOKEN: ${{ steps.csrf.outputs.csrf_token }}
+          COOKIE_FILE: ${{ steps.csrf.outputs.cookie_file }}
+          BUNDLE_ROOT: ${{ steps.build.outputs.bundle_root }}
         run: |
           set -euo pipefail
 
           success_count=0
           failure_count=0
+          created_count=0
+          updated_count=0
+          replaced_count=0
 
-          encode_odata_key() {
-            local value="$1"
-
-            # OData string literals escape single quotes by doubling them.
-            printf "%s" "$value" |
-              sed "s/'/''/g"
-          }
-
-          while IFS= read -r bundle_file; do
-            artifact_id=$(basename "$bundle_file" .zip)
-            escaped_id=$(encode_odata_key "$artifact_id")
-
-            echo "Importing integration flow: $artifact_id"
-
-            artifact_content=$(
-              base64 -w 0 "$bundle_file"
-            )
-
-            payload_file=$(mktemp)
-
-            jq -n \
-              --arg name "$artifact_id" \
-              --arg content "$artifact_content" \
-              '{
-                Name: $name,
-                ArtifactContent: $content
-              }' > "$payload_file"
-
-            probe_file=$(mktemp)
-
-            probe_code=$(curl -sS \
-              -o "$probe_file" \
-              -w "%{http_code}" \
-              "${TARGET_CPI_HOST}/api/v1/IntegrationDesigntimeArtifacts(Id='${escaped_id}',Version='active')" \
-              -H "Authorization: Bearer $TARGET_CPI_TOKEN" \
-              -H "Accept: application/json")
-
-            case "$probe_code" in
-              200)
-                echo "Artifact exists. Updating active version."
-
-                response_file=$(mktemp)
-
-                import_code=$(curl -sS \
-                  -o "$response_file" \
-                  -w "%{http_code}" \
-                  -X PUT \
-                  "${TARGET_CPI_HOST}/api/v1/IntegrationDesigntimeArtifacts(Id='${escaped_id}',Version='active')" \
-                  -H "Authorization: Bearer $TARGET_CPI_TOKEN" \
-                  -H "Accept: application/json" \
-                  -H "Content-Type: application/json" \
-                  --data-binary @"$payload_file")
-                ;;
-
-              404)
-                echo "Artifact does not exist. Creating it in package $PACKAGE_ID."
-
-                response_file=$(mktemp)
-
-                import_code=$(curl -sS \
-                  -o "$response_file" \
-                  -w "%{http_code}" \
-                  -X POST \
-                  "${TARGET_CPI_HOST}/api/v1/IntegrationDesigntimeArtifacts" \
-                  -H "Authorization: Bearer $TARGET_CPI_TOKEN" \
-                  -H "Accept: application/json" \
-                  -H "Content-Type: application/json" \
-                  --data-binary @- <<JSON
-          {
-            "Id": "$(printf "%s" "$artifact_id" | sed 's/\\/\\\\/g; s/"/\\"/g')",
-            "Name": "$(printf "%s" "$artifact_id" | sed 's/\\/\\\\/g; s/"/\\"/g')",
-            "PackageId": "$(printf "%s" "$PACKAGE_ID" | sed 's/\\/\\\\/g; s/"/\\"/g')",
-            "ArtifactContent": "$artifact_content"
-          }
-          JSON
+          entity_sets=(
+            IntegrationDesigntimeArtifacts
+            MessageMappingDesigntimeArtifacts
+            ValueMappingDesigntimeArtifacts
+            ScriptCollectionDesigntimeArtifacts
+            MessageTypeDesigntimeArtifacts
+            FaultMessageTypeDesigntimeArtifacts
+            DataTypeDesigntimeArtifacts
+            ServiceInterfaceDesigntimeArtifacts
           )
-                ;;
 
-              *)
-                echo "Failed to check artifact $artifact_id, HTTP $probe_code"
-                cat "$probe_file"
-                rm -f "$probe_file" "$payload_file"
-                exit 1
-                ;;
-            esac
+          odata_escape() {
+            printf "%s" "$1" | sed "s/'/''/g"
+          }
 
-            rm -f "$probe_file" "$payload_file"
+          write_error() {
+            local entity_set="$1"
+            local artifact_id="$2"
+            local http_code="$3"
+            local response_file="$4"
 
-            if [[ ! "$import_code" =~ ^2 ]]; then
-              echo "Import failed for $artifact_id, HTTP $import_code"
-              cat "$response_file"
-              failure_count=$((failure_count + 1))
-              rm -f "$response_file"
+            echo "::error title=CPI import failed::${entity_set}/${artifact_id} returned HTTP ${http_code}"
+            cat "$response_file"
+          }
+
+          for entity_set in "${entity_sets[@]}"; do
+            entity_directory="${BUNDLE_ROOT}/${entity_set}"
+
+            if [[ ! -d "$entity_directory" ]]; then
               continue
             fi
 
-            rm -f "$response_file"
+            while IFS= read -r bundle_file; do
+              artifact_id=$(basename "$bundle_file" .zip)
+              escaped_id=$(odata_escape "$artifact_id")
 
-            echo "Imported successfully: $artifact_id"
-            success_count=$((success_count + 1))
+              metadata_file="${entity_directory}/${artifact_id}.metadata.json"
+              artifact_content=$(base64 -w 0 "$bundle_file")
 
-          done < <(
-            find "$BUNDLE_DIRECTORY" \
-              -maxdepth 1 \
-              -type f \
-              -name "*.zip" \
-              -print |
-            sort
-          )
+              artifact_name="$artifact_id"
+              artifact_description="Imported from approved Git commit $APPROVED_COMMIT"
+
+              create_payload=$(jq -n \
+                --arg id "$artifact_id" \
+                --arg packageId "$PACKAGE_ID" \
+                --arg name "$artifact_name" \
+                --arg description "$artifact_description" \
+                --arg content "$artifact_content" \
+                '{
+                  Id: $id,
+                  PackageId: $packageId,
+                  Name: $name,
+                  Description: $description,
+                  ArtifactContent: $content
+                }')
+
+              update_payload=$(jq -n \
+                --arg name "$artifact_name" \
+                --arg description "$artifact_description" \
+                --arg content "$artifact_content" \
+                '{
+                  Name: $name,
+                  Description: $description,
+                  ArtifactContent: $content
+                }')
+
+              # Schemas for these types do not accept Name on update.
+              case "$entity_set" in
+                MessageTypeDesigntimeArtifacts|FaultMessageTypeDesigntimeArtifacts)
+                  update_payload=$(jq -n \
+                    --arg description "$artifact_description" \
+                    --arg content "$artifact_content" \
+                    '{
+                      Description: $description,
+                      ArtifactContent: $content
+                    }')
+                  ;;
+
+                DataTypeDesigntimeArtifacts)
+                  update_payload=$(jq -n \
+                    --arg description "$artifact_description" \
+                    --arg content "$artifact_content" \
+                    '{
+                      Description: $description,
+                      ArtifactContent: $content
+                    }')
+                  ;;
+
+                ScriptCollectionDesigntimeArtifacts)
+                  update_payload=$(jq -n \
+                    --arg name "$artifact_name" \
+                    --arg content "$artifact_content" \
+                    '{
+                      Name: $name,
+                      ArtifactContent: $content
+                    }')
+                  ;;
+
+                IntegrationDesigntimeArtifacts)
+                  update_payload=$(jq -n \
+                    --arg name "$artifact_name" \
+                    --arg content "$artifact_content" \
+                    '{
+                      Name: $name,
+                      ArtifactContent: $content
+                    }')
+                  ;;
+              esac
+
+              response_file=$(mktemp)
+
+              probe_code=$(curl -sS \
+                -o "$response_file" \
+                -w "%{http_code}" \
+                "${TARGET_CPI_HOST}/api/v1/${entity_set}(Id='${escaped_id}',Version='active')" \
+                -H "Authorization: Bearer $ACCESS_TOKEN" \
+                -H "Accept: application/json")
+
+              if [[ "$probe_code" == "200" ]]; then
+                if [[ "$entity_set" == "ValueMappingDesigntimeArtifacts" ]]; then
+                  echo "Replacing existing value mapping: $artifact_id"
+
+                  delete_code=$(curl -sS \
+                    -o "$response_file" \
+                    -w "%{http_code}" \
+                    -X DELETE \
+                    "${TARGET_CPI_HOST}/api/v1/${entity_set}(Id='${escaped_id}',Version='active')" \
+                    -H "Authorization: Bearer $ACCESS_TOKEN" \
+                    -H "Accept: application/json" \
+                    -H "X-CSRF-Token: $CSRF_TOKEN" \
+                    -b "$COOKIE_FILE" \
+                    -c "$COOKIE_FILE")
+
+                  if [[ ! "$delete_code" =~ ^2 ]]; then
+                    write_error \
+                      "$entity_set" \
+                      "$artifact_id" \
+                      "$delete_code" \
+                      "$response_file"
+
+                    failure_count=$((failure_count + 1))
+                    rm -f "$response_file"
+                    continue
+                  fi
+
+                  create_code=$(curl -sS \
+                    -o "$response_file" \
+                    -w "%{http_code}" \
+                    -X POST \
+                    "${TARGET_CPI_HOST}/api/v1/${entity_set}" \
+                    -H "Authorization: Bearer $ACCESS_TOKEN" \
+                    -H "Accept: application/json" \
+                    -H "Content-Type: application/json" \
+                    -H "X-CSRF-Token: $CSRF_TOKEN" \
+                    -b "$COOKIE_FILE" \
+                    -c "$COOKIE_FILE" \
+                    -d "$create_payload")
+
+                  if [[ "$create_code" != "201" ]]; then
+                    write_error \
+                      "$entity_set" \
+                      "$artifact_id" \
+                      "$create_code" \
+                      "$response_file"
+
+                    failure_count=$((failure_count + 1))
+                    rm -f "$response_file"
+                    continue
+                  fi
+
+                  replaced_count=$((replaced_count + 1))
+
+                else
+                  echo "Updating $entity_set/$artifact_id"
+
+                  update_code=$(curl -sS \
+                    -o "$response_file" \
+                    -w "%{http_code}" \
+                    -X PUT \
+                    "${TARGET_CPI_HOST}/api/v1/${entity_set}(Id='${escaped_id}',Version='active')" \
+                    -H "Authorization: Bearer $ACCESS_TOKEN" \
+                    -H "Accept: application/json" \
+                    -H "Content-Type: application/json" \
+                    -H "X-CSRF-Token: $CSRF_TOKEN" \
+                    -b "$COOKIE_FILE" \
+                    -c "$COOKIE_FILE" \
+                    -d "$update_payload")
+
+                  if [[ ! "$update_code" =~ ^2 ]]; then
+                    write_error \
+                      "$entity_set" \
+                      "$artifact_id" \
+                      "$update_code" \
+                      "$response_file"
+
+                    failure_count=$((failure_count + 1))
+                    rm -f "$response_file"
+                    continue
+                  fi
+
+                  updated_count=$((updated_count + 1))
+                fi
+
+              elif [[ "$probe_code" == "404" ]]; then
+                echo "Creating $entity_set/$artifact_id"
+
+                create_code=$(curl -sS \
+                  -o "$response_file" \
+                  -w "%{http_code}" \
+                  -X POST \
+                  "${TARGET_CPI_HOST}/api/v1/${entity_set}" \
+                  -H "Authorization: Bearer $ACCESS_TOKEN" \
+                  -H "Accept: application/json" \
+                  -H "Content-Type: application/json" \
+                  -H "X-CSRF-Token: $CSRF_TOKEN" \
+                  -b "$COOKIE_FILE" \
+                  -c "$COOKIE_FILE" \
+                  -d "$create_payload")
+
+                if [[ "$create_code" != "201" ]]; then
+                  write_error \
+                    "$entity_set" \
+                    "$artifact_id" \
+                    "$create_code" \
+                    "$response_file"
+
+                  failure_count=$((failure_count + 1))
+                  rm -f "$response_file"
+                  continue
+                fi
+
+                created_count=$((created_count + 1))
+
+              else
+                write_error \
+                  "$entity_set" \
+                  "$artifact_id" \
+                  "$probe_code" \
+                  "$response_file"
+
+                rm -f "$response_file"
+                exit 1
+              fi
+
+              success_count=$((success_count + 1))
+              rm -f "$response_file"
+
+            done < <(
+              find "$entity_directory" \
+                -maxdepth 1 \
+                -type f \
+                -name "*.zip" \
+                -print |
+              sort
+            )
+          done
 
           echo "success_count=$success_count" >> "$GITHUB_OUTPUT"
           echo "failure_count=$failure_count" >> "$GITHUB_OUTPUT"
+          echo "created_count=$created_count" >> "$GITHUB_OUTPUT"
+          echo "updated_count=$updated_count" >> "$GITHUB_OUTPUT"
+          echo "replaced_count=$replaced_count" >> "$GITHUB_OUTPUT"
 
           if [[ "$failure_count" -ne 0 ]]; then
-            echo "$failure_count integration flow import(s) failed."
+            echo "$failure_count artifact import operations failed."
             exit 1
           fi
 
       # ========================================================================
-      # OPTIONAL DEPLOYMENT
+      # DEPLOY EXECUTABLE ARTIFACTS
       # ========================================================================
-      - name: Deploy imported integration flows
+      - name: Deploy executable artifacts
         id: deploy
         if: inputs.deploy_after_import
         shell: bash
         env:
-          TARGET_CPI_TOKEN: ${{ steps.target-auth.outputs.access_token }}
-          BUNDLE_DIRECTORY: ${{ steps.build.outputs.bundle_directory }}
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          CSRF_TOKEN: ${{ steps.csrf.outputs.csrf_token }}
+          COOKIE_FILE: ${{ steps.csrf.outputs.cookie_file }}
+          BUNDLE_ROOT: ${{ steps.build.outputs.bundle_root }}
         run: |
           set -euo pipefail
 
           deployed_count=0
           failure_count=0
+          task_file="$RUNNER_TEMP/deployment-tasks.tsv"
+          : > "$task_file"
 
-          while IFS= read -r bundle_file; do
-            artifact_id=$(basename "$bundle_file" .zip)
+          deployable_types=(
+            "IntegrationDesigntimeArtifacts:DeployIntegrationDesigntimeArtifact"
+            "MessageMappingDesigntimeArtifacts:DeployMessageMappingDesigntimeArtifact"
+            "ValueMappingDesigntimeArtifacts:DeployValueMappingDesigntimeArtifact"
+            "ScriptCollectionDesigntimeArtifacts:DeployScriptCollectionDesigntimeArtifact"
+          )
 
-            echo "Deploying integration flow: $artifact_id"
+          for mapping in "${deployable_types[@]}"; do
+            entity_set="${mapping%%:*}"
+            deploy_endpoint="${mapping#*:}"
+            entity_directory="${BUNDLE_ROOT}/${entity_set}"
 
-            response_file=$(mktemp)
-
-            deploy_code=$(curl -sS \
-              -o "$response_file" \
-              -w "%{http_code}" \
-              -X POST \
-              "${TARGET_CPI_HOST}/api/v1/DeployIntegrationDesigntimeArtifact?Id=$(jq -rn --arg value "$artifact_id" '$value|@uri')&Version=active" \
-              -H "Authorization: Bearer $TARGET_CPI_TOKEN" \
-              -H "Accept: application/json")
-
-            if [[ ! "$deploy_code" =~ ^2 ]]; then
-              echo "Deployment request failed for $artifact_id, HTTP $deploy_code"
-              cat "$response_file"
-              failure_count=$((failure_count + 1))
-              rm -f "$response_file"
+            if [[ ! -d "$entity_directory" ]]; then
               continue
             fi
 
-            rm -f "$response_file"
+            while IFS= read -r bundle_file; do
+              artifact_id=$(basename "$bundle_file" .zip)
 
-            echo "Deployment accepted: $artifact_id"
-            deployed_count=$((deployed_count + 1))
+              encoded_id=$(jq -rn \
+                --arg value "'${artifact_id}'" \
+                '$value | @uri')
 
-          done < <(
-            find "$BUNDLE_DIRECTORY" \
-              -maxdepth 1 \
-              -type f \
-              -name "*.zip" \
-              -print |
-            sort
-          )
+              encoded_version=$(jq -rn \
+                --arg value "'active'" \
+                '$value | @uri')
+
+              response_file=$(mktemp)
+
+              deploy_code=$(curl -sS \
+                -o "$response_file" \
+                -w "%{http_code}" \
+                -X POST \
+                "${TARGET_CPI_HOST}/api/v1/${deploy_endpoint}?Id=${encoded_id}&Version=${encoded_version}" \
+                -H "Authorization: Bearer $ACCESS_TOKEN" \
+                -H "Accept: application/json" \
+                -H "X-CSRF-Token: $CSRF_TOKEN" \
+                -b "$COOKIE_FILE" \
+                -c "$COOKIE_FILE")
+
+              if [[ "$deploy_code" != "202" ]]; then
+                echo "Deployment failed for $entity_set/$artifact_id, HTTP $deploy_code"
+                cat "$response_file"
+
+                failure_count=$((failure_count + 1))
+                rm -f "$response_file"
+                continue
+              fi
+
+              task_id=$(jq -r '
+                .d.TaskId //
+                .TaskId //
+                .taskId //
+                .id //
+                empty
+              ' "$response_file")
+
+              rm -f "$response_file"
+
+              if [[ -z "$task_id" ]]; then
+                echo "Deployment accepted but no task ID returned for $artifact_id."
+                failure_count=$((failure_count + 1))
+                continue
+              fi
+
+              printf "%s\t%s\t%s\n" \
+                "$entity_set" \
+                "$artifact_id" \
+                "$task_id" >> "$task_file"
+
+              echo "Deployment accepted: $entity_set/$artifact_id"
+              echo "Task ID: $task_id"
+
+              deployed_count=$((deployed_count + 1))
+
+            done < <(
+              find "$entity_directory" \
+                -maxdepth 1 \
+                -type f \
+                -name "*.zip" \
+                -print |
+              sort
+            )
+          done
 
           echo "deployed_count=$deployed_count" >> "$GITHUB_OUTPUT"
           echo "failure_count=$failure_count" >> "$GITHUB_OUTPUT"
+          echo "task_file=$task_file" >> "$GITHUB_OUTPUT"
 
           if [[ "$failure_count" -ne 0 ]]; then
-            echo "$failure_count deployment request(s) failed."
+            echo "$failure_count deployment requests failed."
             exit 1
           fi
 
       # ========================================================================
-      # RESULT
+      # POLL BUILD AND DEPLOY STATUS
+      # ========================================================================
+      - name: Wait for deployments
+        id: wait
+        if: inputs.deploy_after_import
+        shell: bash
+        env:
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          TASK_FILE: ${{ steps.deploy.outputs.task_file }}
+        run: |
+          set -euo pipefail
+
+          successful_count=0
+          failed_count=0
+          timeout_seconds=600
+          poll_interval=10
+
+          while IFS=$'\t' read -r entity_set artifact_id task_id; do
+            [[ -n "$task_id" ]] || continue
+
+            echo "Waiting for $entity_set/$artifact_id"
+            elapsed=0
+
+            while true; do
+              response_file=$(mktemp)
+
+              status_code=$(curl -sS \
+                -o "$response_file" \
+                -w "%{http_code}" \
+                "${TARGET_CPI_HOST}/api/v1/BuildAndDeployStatus(TaskId='${task_id}')" \
+                -H "Authorization: Bearer $ACCESS_TOKEN" \
+                -H "Accept: application/json")
+
+              if [[ "$status_code" != "200" ]]; then
+                echo "Status check failed for $task_id, HTTP $status_code"
+                cat "$response_file"
+                rm -f "$response_file"
+
+                failed_count=$((failed_count + 1))
+                break
+              fi
+
+              deployment_status=$(jq -r '
+                .d.Status //
+                .Status //
+                empty
+              ' "$response_file")
+
+              rm -f "$response_file"
+
+              echo "$artifact_id: ${deployment_status:-UNKNOWN}"
+
+              case "$deployment_status" in
+                SUCCESS)
+                  successful_count=$((successful_count + 1))
+                  break
+                  ;;
+
+                ERROR|FAILED|FAILURE)
+                  failed_count=$((failed_count + 1))
+                  break
+                  ;;
+
+                *)
+                  if [[ "$elapsed" -ge "$timeout_seconds" ]]; then
+                    echo "Deployment timed out after ${timeout_seconds}s: $artifact_id"
+                    failed_count=$((failed_count + 1))
+                    break
+                  fi
+
+                  sleep "$poll_interval"
+                  elapsed=$((elapsed + poll_interval))
+                  ;;
+              esac
+            done
+
+          done < "$TASK_FILE"
+
+          echo "successful_count=$successful_count" >> "$GITHUB_OUTPUT"
+          echo "failed_count=$failed_count" >> "$GITHUB_OUTPUT"
+
+          if [[ "$failed_count" -ne 0 ]]; then
+            echo "$failed_count deployment operations failed or timed out."
+            exit 1
+          fi
+
+      # ========================================================================
+      # SUMMARY
       # ========================================================================
       - name: Write deployment summary
         if: always()
         shell: bash
         run: |
           {
-            echo "## Approved CPI deployment"
+            echo "## Approved CPI transport"
             echo ""
             echo "- **Package:** \`$PACKAGE_ID\`"
             echo "- **Approved commit:** \`$APPROVED_COMMIT\`"
             echo "- **ActiveControl Business Task:** \`$BUSINESS_TASK_ID\`"
             echo "- **ActiveControl Transport Form:** \`$TRANSPORT_FORM_ID\`"
-            echo "- **Bundles built:** \`${{ steps.build.outputs.bundle_count || '0' }}\`"
-            echo "- **Flows imported:** \`${{ steps.import.outputs.success_count || '0' }}\`"
+            echo "- **Package created:** \`${{ steps.package.outputs.created || 'unknown' }}\`"
+            echo "- **Artifacts in snapshot:** \`${{ steps.verify.outputs.artifact_count || '0' }}\`"
+            echo "- **Bundles built:** \`${{ steps.build.outputs.total_bundles || '0' }}\`"
+            echo "- **Artifacts created:** \`${{ steps.import.outputs.created_count || '0' }}\`"
+            echo "- **Artifacts updated:** \`${{ steps.import.outputs.updated_count || '0' }}\`"
+            echo "- **Value mappings replaced:** \`${{ steps.import.outputs.replaced_count || '0' }}\`"
+            echo "- **Successful imports:** \`${{ steps.import.outputs.success_count || '0' }}\`"
             echo "- **Import failures:** \`${{ steps.import.outputs.failure_count || '0' }}\`"
             echo "- **Deploy after import:** \`$DEPLOY_AFTER_IMPORT\`"
 
             if [[ "$DEPLOY_AFTER_IMPORT" == "true" ]]; then
-              echo "- **Deployment requests accepted:** \`${{ steps.deploy.outputs.deployed_count || '0' }}\`"
-              echo "- **Deployment request failures:** \`${{ steps.deploy.outputs.failure_count || '0' }}\`"
+              echo "- **Deployment requests:** \`${{ steps.deploy.outputs.deployed_count || '0' }}\`"
+              echo "- **Successful deployments:** \`${{ steps.wait.outputs.successful_count || '0' }}\`"
+              echo "- **Deployment failures:** \`${{ steps.wait.outputs.failed_count || '0' }}\`"
             fi
           } >> "$GITHUB_STEP_SUMMARY"

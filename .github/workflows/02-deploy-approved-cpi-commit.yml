@@ -775,13 +775,26 @@ jobs:
                 continue
               fi
 
-              task_id=$(jq -r '
-                .d.TaskId //
-                .TaskId //
-                .taskId //
-                .id //
-                empty
-              ' "$response_file")
+              # SAP CPI can return the deployment task ID either as JSON,
+              # a quoted JSON string, or plain text.
+              if jq -e . "$response_file" >/dev/null 2>&1; then
+                task_id=$(jq -r '
+                  if type == "string" then
+                    .
+                  else
+                    .d.TaskId //
+                    .TaskId //
+                    .taskId //
+                    .id //
+                    empty
+                  end
+                ' "$response_file")
+              else
+                task_id=$(
+                  tr -d '\r\n' < "$response_file" |
+                  sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s/^"//; s/"$//'
+                )
+              fi
 
               rm -f "$response_file"
 

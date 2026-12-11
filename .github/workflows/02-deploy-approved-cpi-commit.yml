@@ -857,7 +857,5 @@ jobs:
 
             if [[ "$DEPLOY_AFTER_IMPORT" == "true" ]]; then
               echo "- **Deployment requests:** \`${{ steps.deploy.outputs.deployed_count || '0' }}\`"
-              echo "- **Successful deployments:** \`${{ steps.wait.outputs.successful_count || '0' }}\`"
-              echo "- **Deployment failures:** \`${{ steps.wait.outputs.failed_count || '0' }}\`"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
